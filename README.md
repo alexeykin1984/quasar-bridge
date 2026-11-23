@@ -1,6 +1,6 @@
 [![Лицензия: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-[Assist adaptation and speaker package build](ASSIST.md)
+[Установка и настройка Assist, ESPHome и Music Assistant](#assist-esphome-и-music-assistant)
 [![Go](https://img.shields.io/badge/go-1.27.3-00ADD8.svg)](go.mod)
 [![Платформа](https://img.shields.io/badge/platform-Yandex%20Station%20ARM64%20%7C%20ARMv7-ffcc00.svg)](#что-понадобится)
 
@@ -210,6 +210,97 @@ AirPlay: может проверить состояние, включить ил
 поставить воспроизведение на паузу, продолжить его, переключить трек
 и изменить громкость. Например: «Алиса, спроси нейросеть, подключён ли
 сейчас кто-нибудь по AirPlay». 
+## Assist, ESPHome и Music Assistant
+
+Эта ветка добавляет голосовое управление через Home Assistant Assist,
+подключение колонки как устройства ESPHome, офлайн-распознавание и голосовой
+поиск в Music Assistant.
+
+### Сборка и установка пакета
+
+Нужна колонка с root-доступом по SSH. На компьютере с Docker, Git и curl
+выполните команды из каталога репозитория. Замените `SPEAKER_HOST` на адрес
+колонки и при необходимости укажите её SSH-порт.
+
+```sh
+sh scripts/build-assist-package.sh
+QUASAR_RELEASE_URL="file://$(pwd)/dist" sh install.sh root@SPEAKER_HOST -p 2222
+```
+
+По умолчанию собирается пакет ARM64. Для 32-битной колонки запустите сборку
+с `ARCH=armv7`. Скрипт применяет патч буферизованного ALAC к
+`station-airplay` и запускает тесты Go. Установщик проверяет контрольную
+сумму локального архива и запускает мастер настройки на колонке.
+
+### Настройка Home Assistant Assist и ESPHome
+
+1. Создайте в Home Assistant долгосрочный токен для моста. Откройте нужные
+   устройства для управления через Assist.
+2. Добавьте на колонке параметры в `/data/opt/quasar-bridge/runtime.env`.
+   Замените примеры своими значениями. Храните файл с токеном в тайне.
+
+   ```sh
+   QUASAR_HOME_ASSIST_URL=http://HOME_ASSISTANT_HOST:8123
+   QUASAR_HOME_ASSIST_TOKEN=YOUR_HOME_ASSISTANT_TOKEN
+   QUASAR_HOME_ASSIST_LANGUAGE=ru
+   QUASAR_HOME_ASSIST_FALLBACK=none
+   QUASAR_ESPHOME_LISTEN=:6053
+   QUASAR_ESPHOME_FRIENDLY_NAME='Колонка в гостиной'
+   QUASAR_ESPHOME_AREA='Гостиная'
+   ```
+
+3. Перезапустите мост и добавьте обнаруженную колонку в интеграции ESPHome
+   в Home Assistant. Если обнаружение не сработало, укажите адрес колонки и
+   порт `6053` вручную. Ключ шифрования не нужен. Оставьте порт в доверенной
+   локальной сети.
+4. Назначьте устройство нужной комнате. Чтобы Assist учитывал эту комнату
+   в командах вроде «включи свет», запишите ID устройства Home Assistant
+   в `QUASAR_HOME_ASSIST_DEVICE_ID` и перезапустите мост. Звуковое подтверждение
+   включается в ESPHome или через `QUASAR_HOME_ASSIST_QUIET=1`. Сам звук можно
+   выбрать в ESPHome или передать через `QUASAR_HOME_ASSIST_QUIET_SOUND`.
+
+### Офлайн-режим и известные команды Home Assistant
+
+Для этих функций запустите отдельный HTTP-помощник `quasar-offline` на
+сервере, доступном колонке по локальной сети. Мост обращается к его
+`/healthz`, `/stt`, `/tts` и `/match`. Сам помощник, его Docker Compose,
+GigaAM и экспортёр Speech-to-Phrase находятся за пределами этого форка.
+
+Добавьте в `runtime.env` адрес помощника и общий секрет, затем перезапустите
+мост. На сервере помощника должен быть задан тот же секрет.
+
+```sh
+QUASAR_OFFLINE_HELPER=http://OFFLINE_HELPER_HOST:8790
+QUASAR_OFFLINE_SECRET=YOUR_HELPER_SECRET
+```
+
+Чтобы пользовательские голосовые команды маршрутизировались в Assist
+и при наличии интернета, включите **Известные команды HA** в диагностике
+моста, в разделе **Настройки → Маршрутизация**. В Home Assistant добавьте к
+автоматизации триггер **Предложение**, например
+`(включи|приготовь|сделай) какао`. Когда помощник обновит шаблоны, `/match`
+начнёт узнавать фразу. В конфигурации со Speech-to-Phrase 2.2.0 проверка
+Home Assistant идёт каждые 60 секунд, затем добавляется время на сборку
+грамматики и автоматический экспорт.
+
+### Голосовое управление Music Assistant
+
+1. Подключите Music Assistant к Home Assistant. Включите AirPlay на
+   колонке, найдите её в Music Assistant и проверьте воспроизведение.
+   Если доступен выбор тайминга, используйте **AirPlay 2 — PTP timing**.
+2. Задайте в `runtime.env` параметр `QUASAR_MUSIC_ASSISTANT_PLAYER` с ID
+   сущности `media_player.*` нужного плеера Music Assistant в Home Assistant.
+   Перезапустите мост.
+3. В диагностике откройте **Настройки → Маршрутизация → Правила
+   маршрутизации**. Если правила `my_music` нет в сохранённой конфигурации,
+   скопируйте его из [config.example.json](config.example.json). Поставьте
+   его выше правил, которые могут перехватить ту же фразу, сохраните
+   и примените конфигурацию. Именованная группа `query` передаёт название
+   песни или исполнителя в поиск.
+
+Для проверки скажите «Алиса, включи мою музыку Alphaville», затем
+«Алиса, дальше», «Алиса, пауза» и «Алиса, стоп».
+
 ## Дополнительные возможности
 
 Настройки Bridge можно менять голосом при включённых инструментах нейросети:

@@ -1,0 +1,39 @@
+services:
+  gigaam:
+    image: rhasspy/wyoming-whisper:3.9.1
+    command: --uri tcp://0.0.0.0:10301 --stt-library onnx-asr --model gigaam-v3-rnnt --language ru
+    volumes:
+      - gigaam-data:/data
+    restart: unless-stopped
+
+  speech-to-phrase:
+    image: speech-to-phrase-next:2.2.0-6c2ae7f
+    env_file: offline.env
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        export SUPERVISOR_TOKEN="$$HA_TOKEN"
+        exec /usr/src/.venv/bin/python /config-v2/serve.py --language ru --hass-api "$${HA_URL%/}/api" --data /data --refresh-interval 60
+    volumes:
+      - speech-to-phrase-data:/data
+      - ./speech-to-phrase:/config-v2:ro
+      - ./templates:/quasar-local:ro
+      - ./export:/quasar-export
+    restart: unless-stopped
+
+  quasar-offline:
+    build: ./helper
+    env_file: offline.env
+    environment:
+      GIGAAM_URI: tcp://gigaam:10301
+      SENTENCES: /quasar-templates/sentences.yaml
+      VAD_MIN: "6"
+    ports:
+      - "8790:8790"
+    volumes:
+      - ./export:/quasar-templates:ro
+    restart: unless-stopped
+
+volumes:
+  gigaam-data:
+  speech-to-phrase-data:

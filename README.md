@@ -261,27 +261,100 @@ QUASAR_RELEASE_URL="file://$(pwd)/dist" sh install.sh root@SPEAKER_HOST -p 2222
 
 ### Офлайн-режим и известные команды Home Assistant
 
-Для этих функций запустите отдельный HTTP-помощник `quasar-offline` на
-сервере, доступном колонке по локальной сети. Мост обращается к его
-`/healthz`, `/stt`, `/tts` и `/match`. Сам помощник, его Docker Compose,
-GigaAM и экспортёр Speech-to-Phrase находятся за пределами этого форка.
+Для этого раздела нужен Linux-сервер с Docker Compose, доступный колонке по
+локальной сети. В [каталоге `offline/`](offline/) есть помощник и Compose для
+трёх сервисов. GigaAM распознаёт речь, Home Assistant озвучивает ответ через
+вашу TTS-интеграцию, а Speech-to-Phrase 2.2.0 обновляет шаблоны для `/match`.
 
-Добавьте в `runtime.env` адрес помощника и общий секрет, затем перезапустите
-мост. На сервере помощника должен быть задан тот же секрет.
+1. **Подготовьте Home Assistant.** Создайте долгосрочный токен для серверного
+   помощника. Проверьте, что в Home Assistant работает русская TTS-интеграция
+   и известен её ID, например `tts.silero_server`. Если хотите проверить
+   пользовательскую фразу, добавьте в автоматизацию триггер **Предложение**,
+   например `(включи|приготовь|сделай) какао`, и сохраните автоматизацию.
+2. **Настройте сервер.** Выполните из каталога форка:
 
-```sh
-QUASAR_OFFLINE_HELPER=http://OFFLINE_HELPER_HOST:8790
-QUASAR_OFFLINE_SECRET=YOUR_HELPER_SECRET
-```
+   ```sh
+   cd offline
+   umask 077
+   cp -n offline.env.example offline.env
+   chmod 600 offline.env
+   mkdir -p export
+   openssl rand -hex 32
+   ```
 
-Чтобы пользовательские голосовые команды маршрутизировались в Assist
-и при наличии интернета, включите **Известные команды HA** в диагностике
-моста, в разделе **Настройки → Маршрутизация**. В Home Assistant добавьте к
-автоматизации триггер **Предложение**, например
-`(включи|приготовь|сделай) какао`. Когда помощник обновит шаблоны, `/match`
-начнёт узнавать фразу. В конфигурации со Speech-to-Phrase 2.2.0 проверка
-Home Assistant идёт каждые 60 секунд, затем добавляется время на сборку
-грамматики и автоматический экспорт.
+   Откройте `offline.env`. Укажите в `HA_URL` адрес Home Assistant, доступный
+   из Docker, в `HA_TOKEN` его токен, в `SECRET` строку из последней команды,
+   а в `TTS_ENGINE` ID вашей TTS-сущности. Если у TTS нужен конкретный голос,
+   добавьте `TTS_VOICE` с его ID. Оставьте `STT_ENGINES` пустым для прямого
+   распознавания через GigaAM. Если уже есть резервный Wyoming STT в HA,
+   можно указать здесь его ID вида `stt.*`.
+3. **Соберите образ Speech-to-Phrase и запустите сервисы.** Для сервера amd64
+   выполните из того же каталога:
+
+   ```sh
+   src="$(mktemp -d)"
+   git clone https://github.com/OHF-Voice/apps.git "$src"
+   git -C "$src" checkout 6c2ae7f0dfbde74ad926d15dc865c085d0255c50
+   docker build --build-arg BUILD_FROM=ghcr.io/home-assistant/amd64-base-debian:trixie \
+     --build-arg BUNDLE_MODEL= -t speech-to-phrase-next:2.2.0-6c2ae7f "$src/speech-to-phrase"
+   docker compose config --quiet
+   docker compose up -d --build
+   docker compose logs -f speech-to-phrase
+   ```
+
+   Для сервера arm64 используйте базовый образ
+   `ghcr.io/home-assistant/aarch64-base-debian:trixie`. При первом запуске
+   сервисы загружают модели. Дождитесь сообщения `Published Quasar grammar`.
+   В `offline/export/` должен появиться `sentences.yaml`. Модели сохраняются
+   в томах Docker, шаблоны автоматически обновляются примерно раз в минуту
+   при изменениях в Home Assistant.
+
+   Если автоматическая загрузка русской модели зависла, скачайте
+   [архив модели](https://huggingface.co/datasets/rhasspy/rhasspy-speech/resolve/9e6bcf3af07909f39f71674f62372508d00dd4a9/models/stt_ru_conformer_ctc_large.tar.gz)
+   вручную. Положите файл `stt_ru_conformer_ctc_large.tar.gz` в каталог
+   `offline/` и выполните:
+
+   ```sh
+   docker compose stop speech-to-phrase
+   docker compose run --rm --no-deps \
+     -v "$PWD/stt_ru_conformer_ctc_large.tar.gz:/model.tar.gz:ro" \
+     --entrypoint /usr/src/.venv/bin/python speech-to-phrase /config-v2/import_model.py
+   docker compose up -d speech-to-phrase
+   docker compose logs -f speech-to-phrase
+   ```
+
+4. **Проверьте помощник на сервере.** Введите тот же секрет, что в
+   `offline.env`, когда команда его запросит. Проверка `/match` возвращает
+   текст и оценку совпадения. Она не запускает автоматизацию.
+
+   ```bash
+   curl -fsS http://127.0.0.1:8790/healthz
+   read -rsp 'Секрет помощника: ' helper_secret
+   printf '\n'
+   curl -fsS http://127.0.0.1:8790/match \
+     -H "Authorization: Bearer $helper_secret" \
+     -H 'Content-Type: application/json' \
+     --data '{"text":"сделай какао"}'
+   unset helper_secret
+   ```
+
+   Если вы добавили триггер из первого шага, ожидается
+   `{"text":"сделай какао","score":100.0}`.
+5. **Подключите колонку.** На колонке добавьте в
+   `/data/opt/quasar-bridge/runtime.env` адрес сервера в локальной сети и
+   секрет из `offline.env`. Перезапустите мост.
+
+   ```sh
+   QUASAR_OFFLINE_HELPER=http://OFFLINE_HELPER_HOST:8790
+   QUASAR_OFFLINE_SECRET=YOUR_HELPER_SECRET
+   ```
+
+6. **Проверьте обе функции.** В диагностике моста включите **Известные команды
+   HA** в разделе **Настройки → Маршрутизация**. Проверьте, что «сделай какао»
+   уходит в Assist. Для офлайн-теста можно временно выставить
+   `QUASAR_OFFLINE_FORCE=1` и перезапустить мост, оставив колонку в локальной
+   сети. Проверьте безопасную команду, затем удалите параметр и снова
+   перезапустите мост.
 
 ### Голосовое управление Music Assistant
 

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"net/url"
@@ -76,6 +77,9 @@ func parseConfig(raw []byte, modelOptional bool) (config, error) {
 	cfg := config{Diagnostics: diagnosticsConfig{Port: 2704}, DialogueContext: dialogue.DefaultConfig(), Routing: bridge.DefaultRoutingConfig(), ConversationLog: journal.DefaultConfig(), AssistantTools: assistant.DefaultConfig(), LocalProgress: progressConfig{AfterMS: 2000, IntervalMS: 4000}, LLMAPI: "chat_completions", LLMMaxOutputTokens: 4096, ListenAfterReply: true, LLMStripPrefixes: bridge.DefaultStripPrefixes(), LLMTTSMarkup: true}
 	if json.Unmarshal(raw, &cfg, json.RejectUnknownMembers(true)) != nil {
 		return cfg, errors.New("invalid configuration JSON")
+	}
+	if err := migrateMusicAssistantRules(raw, &cfg.Routing); err != nil {
+		return cfg, err
 	}
 	for name, target := range map[string]*string{
 		"QUASAR_LISTEN": &cfg.Listen, "QUASAR_UPSTREAM": &cfg.Upstream,
@@ -206,6 +210,14 @@ func parseConfig(raw []byte, modelOptional bool) (config, error) {
 		if endpoint := os.Getenv("QUASAR_HOME_MCP_URL"); endpoint != "" && !validEndpoint(endpoint, "http", "https") {
 			return cfg, errors.New("invalid QUASAR_HOME_MCP_URL")
 		}
+		if endpoint := os.Getenv("QUASAR_HOME_ASSIST_URL"); endpoint != "" {
+			if !validEndpoint(endpoint, "http", "https") {
+				return cfg, errors.New("invalid QUASAR_HOME_ASSIST_URL")
+			}
+			if os.Getenv("QUASAR_HOME_ASSIST_TOKEN") == "" {
+				return cfg, errors.New("QUASAR_HOME_ASSIST_URL requires QUASAR_HOME_ASSIST_TOKEN")
+			}
+		}
 	}
 	if cfg.LocalProgress.AfterMS < 100 || cfg.LocalProgress.AfterMS > 10000 || cfg.LocalProgress.IntervalMS < 1000 || cfg.LocalProgress.IntervalMS > 10000 {
 		return cfg, errors.New("invalid local_progress timing")
@@ -226,6 +238,19 @@ func parseConfig(raw []byte, modelOptional bool) (config, error) {
 	if _, err := cfg.AirPlay.receiverConfig(); err != nil {
 		return cfg, err
 	}
+	// QUASAR_ROUTING_CLASSIFIER=0: no LLM classification of unmatched phrases
+	// (a small local model makes Alice wait seconds before every general
+	// question); they go straight to the direct default route instead.
+	if os.Getenv("QUASAR_ROUTING_CLASSIFIER") == "0" {
+		off := false
+		cfg.Routing.Classifier.Enabled = &off
+		if cfg.Routing.DefaultRoute == "" || cfg.Routing.DefaultRoute == "classify" {
+			cfg.Routing.DefaultRoute = "yandex"
+		}
+	}
+	if value, ok := os.LookupEnv("QUASAR_HOME_PROBE"); ok {
+		cfg.Routing.HomeProbeEnabled = value != "0"
+	}
 	if _, err := bridge.CompileRouting(cfg.Routing); err != nil {
 		return cfg, err
 	}
@@ -242,4 +267,40 @@ func validEndpoint(raw string, schemes ...string) bool {
 		}
 	}
 	return false
+}
+
+func migrateMusicAssistantRules(raw []byte, routing *bridge.RoutingConfig) error {
+	legacy := configurationValue(raw, "routing.music_assistant_prefixes")
+	rules := configurationValue(raw, "routing.rules")
+	if string(legacy) == "null" && (string(rules) == "null" || os.Getenv("QUASAR_MUSIC_ASSISTANT_PLAYER") == "") {
+		return nil
+	}
+
+	prefixes := routing.LegacyMusicAssistantPrefixes
+	routing.LegacyMusicAssistantPrefixes = nil
+	if string(rules) == "null" {
+		routing.Rules = slices.DeleteFunc(routing.Rules, func(r bridge.RoutingRule) bool {
+			return r.Route == bridge.MusicAssistantRoute
+		})
+	} else if slices.ContainsFunc(routing.Rules, func(r bridge.RoutingRule) bool {
+		return r.Route == bridge.MusicAssistantRoute
+	}) {
+		return nil
+	}
+	if string(legacy) == "null" {
+		prefixes = []string{"включи мою музыку"}
+	}
+	if len(prefixes) == 0 {
+		return nil
+	}
+	rule, err := bridge.MusicAssistantPrefixRule(prefixes)
+	if err != nil {
+		return err
+	}
+	base := rule.Name
+	for i := 2; slices.ContainsFunc(routing.Rules, func(r bridge.RoutingRule) bool { return r.Name == rule.Name }); i++ {
+		rule.Name = fmt.Sprintf("%s_%d", base, i)
+	}
+	routing.Rules = slices.Insert(routing.Rules, 0, rule)
+	return nil
 }

@@ -1,4 +1,6 @@
 [![Лицензия: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
+[Assist adaptation and speaker package build](ASSIST.md)
 [![Go](https://img.shields.io/badge/go-1.27.3-00ADD8.svg)](go.mod)
 [![Платформа](https://img.shields.io/badge/platform-Yandex%20Station%20ARM64%20%7C%20ARMv7-ffcc00.svg)](#что-понадобится)
 

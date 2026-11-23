@@ -7,6 +7,7 @@ import (
 	"quasarbridge/internal/assistant"
 	"quasarbridge/internal/bridge"
 	"quasarbridge/internal/dialogue"
+	"quasarbridge/internal/home"
 	"quasarbridge/internal/sound"
 )
 
@@ -48,7 +49,7 @@ func resolveQuery(ctx context.Context, resolver bridge.Resolver, queue *assistan
 		playback = append(playback, captured)
 		return nil
 	})
-	resolution, err := resolver.Resolve(ctx, text)
+	resolution, err := resolver.Resolve(home.WithTextConfirmation(ctx), text)
 	if err == nil && resolution.Route == "yandex" {
 		if ctx.Err() != nil {
 			err = ctx.Err()

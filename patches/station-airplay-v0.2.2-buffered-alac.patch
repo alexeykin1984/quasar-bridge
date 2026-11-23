@@ -1,0 +1,385 @@
+diff -ru original/audio/server.go modified/audio/server.go
+--- original/audio/server.go	2026-11-22 09:20:58.689528959 +0000
++++ modified/audio/server.go	2026-11-22 09:21:46.480982014 +0000
+@@ -22,6 +22,7 @@
+ 	cancel                       context.CancelFunc
+ 	rate                         int
+ 	sharedKey                    []byte
++	bufferedALAC                 bool
+ 	PeerIP                       net.IP
+ 	mu                           sync.Mutex
+ 	listener                     net.Listener
+@@ -45,6 +46,15 @@
+ 	return &Server{player: p, ctx: ctx, cancel: cancel, rate: 44100, buffer: NewBuffer(128), wake: make(chan struct{}, 1), inputDone: make(chan struct{}), done: make(chan struct{})}
+ }
+ func (s *Server) Setup(key []byte, rate int) (int, error) {
++	return s.setupBuffered(key, rate, false)
++}
++
++// SetupBufferedALAC starts a type-103 TCP stream using the 44.1 kHz ALAC profile.
++func (s *Server) SetupBufferedALAC(key []byte) (int, error) {
++	return s.setupBuffered(key, 44100, true)
++}
++
++func (s *Server) setupBuffered(key []byte, rate int, alac bool) (int, error) {
+ 	if len(key) != 32 || (rate != 44100 && rate != 48000) {
+ 		return 0, fmt.Errorf("unsupported audio key/format")
+ 	}
+@@ -65,6 +75,7 @@
+ 		return 0, err
+ 	}
+ 	s.rate = rate
++	s.bufferedALAC = alac
+ 	s.sharedKey = append([]byte(nil), key...)
+ 	s.listener = l
+ 	s.started = true
+@@ -265,7 +276,7 @@
+ type frameDecoder interface{ Decode([]byte) ([]byte, error) }
+ 
+ func (s *Server) newDecoder() (frameDecoder, error) {
+-	if s.realtime != nil {
++	if s.realtime != nil || s.bufferedALAC {
+ 		return codec.NewAlacDecoder()
+ 	}
+ 	d := codec.NewAacDecoder()
+diff -ru original/audio/server_test.go modified/audio/server_test.go
+--- original/audio/server_test.go	2026-11-22 09:20:58.689553822 +0000
++++ modified/audio/server_test.go	2026-11-22 09:22:29.471245424 +0000
+@@ -6,6 +6,7 @@
+ 	"fmt"
+ 	"github.com/skrashevich/station-airplay/codec"
+ 	"github.com/skrashevich/station-airplay/ptp"
++	"golang.org/x/crypto/chacha20poly1305"
+ 	"io"
+ 	"net"
+ 	"os"
+@@ -237,3 +238,57 @@
+ 		t.Fatalf("output=%d err=%v", len(b), err)
+ 	}
+ }
++
++func TestBufferedALACTCPDecodesToPCM(t *testing.T) {
++	t.Setenv("STATION_AUDIO_HELPER", "1")
++	dest := filepath.Join(t.TempDir(), "pcm")
++	t.Setenv("STATION_AUDIO_CAPTURE", dest)
++	exe, err := os.Executable()
++	if err != nil {
++		t.Fatal(err)
++	}
++	clock := ptp.NewVirtualClock(0)
++	player := NewPlayer(t.Context(), clock, codec.OutputOptions{Command: exe, Args: []string{"-test.run=TestAudioOutputHelper", "--"}})
++	player.BindIP = "127.0.0.1"
++	player.SetVolume(0)
++	stream := NewServer(player)
++	defer stream.Close()
++	key := make([]byte, 32)
++	port, err := stream.SetupBufferedALAC(key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	payload, err := os.ReadFile("../codec/testdata/alac-stereo16-44100.packet")
++	if err != nil {
++		t.Fatal(err)
++	}
++	want, err := os.ReadFile("../codec/testdata/alac-stereo16-44100.pcm")
++	if err != nil {
++		t.Fatal(err)
++	}
++	header := []byte{0x80, 103, 0, 1, 0, 0, 0x10, 0, 0, 0, 0, 0}
++	nonce := [12]byte{4: 1}
++	aead, _ := chacha20poly1305.New(key)
++	packet := aead.Seal(append([]byte(nil), header...), nonce[:], payload, header[4:])
++	packet = append(packet, nonce[4:]...)
++	framed := binary.BigEndian.AppendUint16(nil, uint16(len(packet)+2))
++	c, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", fmtPort(port)))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c.Close()
++	if _, err := c.Write(append(framed, packet...)); err != nil {
++		t.Fatal(err)
++	}
++	c.Close()
++	stream.SetRateAnchorTime(4096, clock.Now())
++	select {
++	case <-stream.Done():
++	case <-time.After(3 * time.Second):
++		t.Fatal("stream did not finish")
++	}
++	got, err := os.ReadFile(dest)
++	if err != nil || !bytes.Equal(got, want) {
++		t.Fatalf("buffered ALAC output: got %d bytes, want %d, err=%v", len(got), len(want), err)
++	}
++}
+diff -ru original/handlers/handler.go modified/handlers/handler.go
+--- original/handlers/handler.go	2026-11-22 09:20:58.696011062 +0000
++++ modified/handlers/handler.go	2026-11-22 09:40:11.952229311 +0000
+@@ -60,6 +60,13 @@
+ 	r.logger.Printf("RTSP %s /%s", req.Method, req.Path)
+ }
+ func (r *Rstp) OnResponse(_ *rtsp.Conn, _ *rtsp.Response) {}
++
++// AllowLargeArtwork permits artwork above the default size after AirPlay pairing.
++func (r *Rstp) AllowLargeArtwork(c *rtsp.Conn) bool {
++	session := r.server.Context.GetSessionForConnection(c.NetConn())
++	return session != nil && session.Encrypter() != nil
++}
++
+ func (r *Rstp) Handle(c *rtsp.Conn, req *rtsp.Request) (response *rtsp.Response, failure error) {
+ 	defer func() {
+ 		if recover() != nil {
+@@ -85,8 +92,7 @@
+ 	if req.Method == "POST" && (req.Path == "pair-setup" || req.Path == "pair-verify") {
+ 		return r.OnPostWeb(c, req)
+ 	}
+-	session := r.server.Context.GetSessionForConnection(c.NetConn())
+-	if session == nil || session.Encrypter() == nil {
++	if !r.AllowLargeArtwork(c) {
+ 		return &rtsp.Response{StatusCode: rtsp.StatusConnectionAuthorizationRequired}, nil
+ 	}
+ 	switch req.Method {
+diff -ru original/handlers/parameter.go modified/handlers/parameter.go
+--- original/handlers/parameter.go	2026-11-22 09:20:58.696099757 +0000
++++ modified/handlers/parameter.go	2026-11-22 09:40:11.802667396 +0000
+@@ -15,6 +15,9 @@
+ 	return &rtsp.Response{StatusCode: rtsp.StatusOK, Header: rtsp.Header{"Content-Type": {"text/parameters"}}, Body: []byte(fmt.Sprintf("volume: %.6f\r\n", r.currentVolume()))}, nil
+ }
+ func (r *Rstp) OnSetParameterWeb(req *rtsp.Request) (*rtsp.Response, error) {
++	if req.IsArtwork() {
++		return &rtsp.Response{StatusCode: rtsp.StatusOK}, nil
++	}
+ 	scanner := bufio.NewScanner(bytes.NewReader(req.Body))
+ 	for scanner.Scan() {
+ 		line := scanner.Text()
+diff -ru original/handlers/realtime_test.go modified/handlers/realtime_test.go
+--- original/handlers/realtime_test.go	2026-11-22 09:20:58.696180699 +0000
++++ modified/handlers/realtime_test.go	2026-11-22 09:21:46.481101437 +0000
+@@ -106,3 +106,32 @@
+ 		})
+ 	}
+ }
++
++func TestSetupMusicAssistantBufferedALAC(t *testing.T) {
++	r, _ := diagnosticHandler(t)
++	r.player.BindIP = "127.0.0.1"
++	r.peerIP = net.ParseIP("127.0.0.1")
++	event, _ := plist.Marshal(map[string]any{"timingProtocol": "PTP"}, plist.BinaryFormat)
++	resp, err := r.OnSetupWeb(&rtsp.Request{Path: "music", Body: event})
++	if err != nil || resp.StatusCode != 200 {
++		t.Fatalf("event setup: %+v %v", resp, err)
++	}
++	stream := setupStreamRequest{Type: 103, CompressionType: 2, AudioFormat: 1 << 18, SampleRate: 44100, Spf: 352, SharedKey: make([]byte, 32)}
++	body, _ := plist.Marshal(setupRtsp{Streams: []setupStreamRequest{stream}}, plist.BinaryFormat)
++	resp, err = r.OnSetupWeb(&rtsp.Request{Path: "music", Body: body})
++	if err != nil || resp.StatusCode != 200 {
++		t.Fatalf("buffered ALAC setup: %+v %v", resp, err)
++	}
++	var result setupSteamsResponse
++	if _, err := plist.Unmarshal(resp.Body, &result); err != nil || len(result.Streams) != 1 {
++		t.Fatalf("stream response: %+v %v", result, err)
++	}
++	s := result.Streams[0]
++	if s.TypeStream != 103 || s.AudioFormat != 1<<18 || s.DataPort == 0 || s.ControlPort != 0 {
++		t.Fatalf("expected buffered ALAC TCP stream: %+v", s)
++	}
++	stream.SampleRate = 48000
++	if _, err := streamRate(stream); err == nil {
++		t.Fatal("accepted unsupported buffered ALAC profile")
++	}
++}
+diff -ru original/handlers/setup.go modified/handlers/setup.go
+--- original/handlers/setup.go	2026-11-22 09:20:58.696202559 +0000
++++ modified/handlers/setup.go	2026-11-22 09:21:46.481055763 +0000
+@@ -54,10 +54,10 @@
+ 	return &rtsp.Response{StatusCode: rtsp.StatusOK, Header: rtsp.Header{"Content-Type": {"application/x-apple-binary-plist"}}, Body: body}, nil
+ }
+ func streamRate(v setupStreamRequest) (int, error) {
+-	if v.Type == 96 {
++	if v.Type == 96 || (v.Type == 103 && v.CompressionType == 2) {
+ 		if v.CompressionType != 2 || len(v.SharedKey) != 32 || v.AudioFormat != 1<<18 ||
+ 			(v.Spf != 0 && v.Spf != 352) || (v.SampleRate != 0 && v.SampleRate != 44100) {
+-			return 0, fmt.Errorf("only realtime ALAC stereo S16 at 44100 Hz is supported")
++			return 0, fmt.Errorf("only ALAC stereo S16 at 44100 Hz is supported")
+ 		}
+ 		return 44100, nil
+ 	}
+@@ -144,6 +144,8 @@
+ 		if err == nil {
+ 			s.SetRealtimeControlPort(stream.ControlPort)
+ 		}
++	} else if stream.CompressionType == 2 {
++		port, err = s.SetupBufferedALAC(stream.SharedKey)
+ 	} else {
+ 		port, err = s.Setup(stream.SharedKey, rate)
+ 	}
+diff -ru original/rtsp/body.go modified/rtsp/body.go
+--- original/rtsp/body.go	2026-11-22 09:20:58.698228705 +0000
++++ modified/rtsp/body.go	2026-11-22 09:40:11.802373377 +0000
+@@ -10,7 +10,7 @@
+ 
+ type body []byte
+ 
+-func (b *body) read(header Header, rb *bufio.Reader) error {
++func (b *body) read(header Header, rb *bufio.Reader, maxLength int64) error {
+ 	cls, ok := header["Content-Length"]
+ 	if !ok {
+ 		*b = nil
+@@ -26,9 +26,9 @@
+ 		return fmt.Errorf("invalid Content-Length")
+ 	}
+ 
+-	if cl > rtspMaxContentLength {
++	if cl > maxLength {
+ 		return fmt.Errorf("Content-Length exceeds %d (it's %d)",
+-			rtspMaxContentLength, cl)
++			maxLength, cl)
+ 	}
+ 
+ 	*b = make([]byte, cl)
+diff -ru original/rtsp/protocol_test.go modified/rtsp/protocol_test.go
+--- original/rtsp/protocol_test.go	2026-11-22 09:20:58.698271166 +0000
++++ modified/rtsp/protocol_test.go	2026-11-22 09:40:11.952229311 +0000
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"bufio"
++	"fmt"
+ 	"strings"
+ 	"testing"
+ )
+@@ -23,3 +24,27 @@
+ 		t.Fatal(err)
+ 	}
+ }
++
++func TestLargeArtworkRequestLimit(t *testing.T) {
++	for _, tc := range []struct {
++		name, method, contentType string
++		length                    int
++		paired, accepted          bool
++	}{
++		{"yandex artwork", "SET_PARAMETER", "image/jpeg", 148369, true, true},
++		{"png upper bound", "SET_PARAMETER", "image/png", rtspMaxArtworkLength, true, true},
++		{"oversize png", "SET_PARAMETER", "image/png", rtspMaxArtworkLength + 1, true, false},
++		{"unpaired artwork", "SET_PARAMETER", "image/jpeg", 148369, false, false},
++		{"other method", "SETUP", "image/jpeg", 148369, true, false},
++		{"other parameters", "SET_PARAMETER", "text/parameters", 148369, true, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			header := fmt.Sprintf("%s /x RTSP/1.0\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n", tc.method, tc.contentType, tc.length)
++			req := new(Request)
++			err := req.read(bufio.NewReader(strings.NewReader(header+strings.Repeat("x", tc.length))), tc.paired)
++			if (err == nil) != tc.accepted || (tc.accepted && len(req.Body) != tc.length) {
++				t.Fatalf("length=%d, err=%v", len(req.Body), err)
++			}
++		})
++	}
++}
+diff -ru original/rtsp/request.go modified/rtsp/request.go
+--- original/rtsp/request.go	2026-11-22 09:20:58.698290721 +0000
++++ modified/rtsp/request.go	2026-11-22 09:40:11.802492801 +0000
+@@ -5,6 +5,7 @@
+ 	"bufio"
+ 	"bytes"
+ 	"fmt"
++	"mime"
+ 	"strconv"
+ )
+ 
+@@ -53,6 +54,20 @@
+ 
+ // Read reads a request.
+ func (req *Request) Read(rb *bufio.Reader) error {
++	return req.read(rb, false)
++}
++
++// IsArtwork reports whether this request carries track artwork.
++func (req *Request) IsArtwork() bool {
++	types := req.Header["Content-Type"]
++	if req.Method != SetParameter || len(types) != 1 {
++		return false
++	}
++	kind, _, err := mime.ParseMediaType(types[0])
++	return err == nil && (kind == "image/jpeg" || kind == "image/png")
++}
++
++func (req *Request) read(rb *bufio.Reader, allowLargeArtwork bool) error {
+ 	byts, err := readBytesLimited(rb, ' ', requestMaxMethodLength)
+ 	if err != nil {
+ 		return err
+@@ -100,7 +115,11 @@
+ 		return err
+ 	}
+ 
+-	err = (*body)(&req.Body).read(req.Header, rb)
++	limit := int64(rtspMaxContentLength)
++	if allowLargeArtwork && req.IsArtwork() {
++		limit = rtspMaxArtworkLength
++	}
++	err = (*body)(&req.Body).read(req.Header, rb, limit)
+ 	if err != nil {
+ 		return err
+ 	}
+diff -ru original/rtsp/response.go modified/rtsp/response.go
+--- original/rtsp/response.go	2026-11-22 09:20:58.698313558 +0000
++++ modified/rtsp/response.go	2026-11-22 09:40:11.802443146 +0000
+@@ -178,7 +178,7 @@
+ 		return err
+ 	}
+ 
+-	err = (*body)(&res.Body).read(res.Header, rb)
++	err = (*body)(&res.Body).read(res.Header, rb, rtspMaxContentLength)
+ 	if err != nil {
+ 		return err
+ 	}
+diff -ru original/rtsp/server.go modified/rtsp/server.go
+--- original/rtsp/server.go	2026-11-22 09:20:58.698336605 +0000
++++ modified/rtsp/server.go	2026-11-22 09:40:11.802571438 +0000
+@@ -81,7 +81,8 @@
+ 				}
+ 				conn.c.SetReadDeadline(deadline)
+ 				req := new(Request)
+-				if err := req.Read(br); err != nil {
++				artwork, ok := h.(interface{ AllowLargeArtwork(*Conn) bool })
++				if err := req.read(br, ok && artwork.AllowLargeArtwork(conn)); err != nil {
+ 					if !errors.Is(err, io.EOF) && ctx.Err() == nil {
+ 						logger.Printf("RTSP read: %v", err)
+ 					}
+diff -ru original/rtsp/utils.go modified/rtsp/utils.go
+--- original/rtsp/utils.go	2026-11-22 09:20:58.698400996 +0000
++++ modified/rtsp/utils.go	2026-11-22 09:40:11.802531351 +0000
+@@ -8,6 +8,7 @@
+ 
+ const (
+ 	rtspMaxContentLength = 128 * 1024
++	rtspMaxArtworkLength = 1024 * 1024
+ )
+ 
+ func readByteEqual(rb *bufio.Reader, cmp byte) error {
+diff -ru original/runtime.go modified/runtime.go
+--- original/runtime.go	2026-11-22 09:20:58.698423414 +0000
++++ modified/runtime.go	2026-11-22 11:47:12.103221580 +0000
+@@ -141,13 +141,21 @@
+ 	s.player.BindIP, s.player.Timing, s.player.OutputDelay = env.IP, s.timing, cfg.delay
+ 	s.player.SetVolume(cfg.volume)
+ 	actualPort := s.control.Addr().(*net.TCPAddr).Port
+-	s.mdns, err = zeroconf.Register(cfg.name, "_airplay._tcp", "local.", actualPort, s.accessory.ToRecords(), []net.Interface{iface})
++	deviceID := strings.ReplaceAll(id.DeviceID, ":", "")
++	// Identical firmware hostnames must not publish multiple IPs for the same
++	// SRV target. Use the receiver identity and the actual IPv4 bind address.
++	mdnsHost := "station-airplay-" + strings.ToLower(deviceID)
++	addresses := []string{env.IP}
++	if ip := net.ParseIP(host); ip != nil && !ip.IsUnspecified() {
++		addresses[0] = ip.String()
++	}
++	s.mdns, err = zeroconf.RegisterProxy(cfg.name, "_airplay._tcp", "local.", actualPort, mdnsHost, addresses, s.accessory.ToRecords(), []net.Interface{iface})
+ 	if err != nil {
+ 		return nil, fmt.Errorf("mDNS: %w", err)
+ 	}
+ 	txt := []string{"ch=2", "cn=1,2", "et=4", "sr=44100", "ss=16", "tp=TCP,UDP", "vn=65537", "vs=366.0",
+ 		"am=StationAirPlay", "sf=0x4", "ft=" + airplayDevice().ToRecord(), "pk=" + hex.EncodeToString(s.hap.Device.PublicKey())}
+-	s.raop, err = zeroconf.Register(strings.ReplaceAll(id.DeviceID, ":", "")+"@"+cfg.name, "_raop._tcp", "local.", actualPort, txt, []net.Interface{iface})
++	s.raop, err = zeroconf.RegisterProxy(deviceID+"@"+cfg.name, "_raop._tcp", "local.", actualPort, mdnsHost, addresses, txt, []net.Interface{iface})
+ 	if err != nil {
+ 		return nil, fmt.Errorf("RAOP mDNS: %w", err)
+ 	}

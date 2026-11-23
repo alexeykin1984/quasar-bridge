@@ -38,7 +38,13 @@ func (c *airPlayConfig) defaults() {
 }
 
 func (c airPlayConfig) receiverConfig() (airplay.Config, error) {
-	cfg := airplay.Config{Name: c.Name, Interface: c.Interface, ListenAddress: c.ListenAddress, DataDir: c.DataDir, Aplay: c.Aplay, Device: c.Device, InitialVolumeDB: c.InitialVolumeDB, Logger: slog.NewLogLogger(slog.Default().Handler(), slog.LevelInfo)}
+	name := c.Name
+	if name == "" {
+		if friendly := strings.TrimSpace(os.Getenv("QUASAR_ESPHOME_FRIENDLY_NAME")); friendly != "" {
+			name = "AirPlay - Алиса " + strings.TrimPrefix(friendly, "Колонка ")
+		}
+	}
+	cfg := airplay.Config{Name: name, Interface: c.Interface, ListenAddress: c.ListenAddress, DataDir: c.DataDir, Aplay: c.Aplay, Device: c.Device, InitialVolumeDB: c.InitialVolumeDB, Logger: slog.NewLogLogger(slog.Default().Handler(), slog.LevelInfo)}
 	if c.OutputDelayMS != nil {
 		if *c.OutputDelayMS < 0 || *c.OutputDelayMS > 5000 {
 			return cfg, errors.New("airplay.output_delay_ms must be between 0 and 5000")
@@ -62,8 +68,9 @@ type airPlayReceiver interface {
 }
 
 type airPlayControl struct {
-	receiver airPlayReceiver
-	app      context.Context
+	receiver              airPlayReceiver
+	app                   context.Context
+	controlMusicAssistant func(context.Context, string) (bool, error)
 }
 
 func newAirPlayControl(app context.Context, cfg airPlayConfig) (*airPlayControl, error) {
@@ -169,7 +176,15 @@ func (c *airPlayControl) ControlMedia(ctx context.Context, action string) (strin
 		err = c.receiver.SetVolume(ctx, db)
 	} else {
 		switch action {
-		case "pause", "resume", "stop", "next", "previous", "restart", "volume_up", "volume_down":
+		case "next", "previous", "pause", "stop":
+			handled := false
+			if c.controlMusicAssistant != nil {
+				handled, err = c.controlMusicAssistant(ctx, action)
+			}
+			if !handled && err == nil {
+				err = c.receiver.Control(ctx, action)
+			}
+		case "resume", "restart", "volume_up", "volume_down":
 			err = c.receiver.Control(ctx, action)
 		default:
 			return "", errors.New("unknown AirPlay media control")

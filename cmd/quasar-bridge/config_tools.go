@@ -56,7 +56,8 @@ var voiceSettings = []voiceSetting{
 	{"conversation_log.max_text_chars", "Лимит символов записи: целое число 1..64000.", "", false},
 	{"routing.default_route", "Маршрут по умолчанию: classify, yandex, llm или home.", "", false},
 	{"routing.classifier.enabled", "Логическое: включить LLM-классификатор запросов без совпавшего правила. При false используется маршрут по умолчанию. Если поле отсутствует, действует прежнее поведение default_route.", "", false},
-	{"routing.rules", "Массив правил по порядку: name, route (yandex/llm/home), disabled, match с contains_any, contains_all_groups, contains_none, starts_with_any, regex, wake_words (ID слов из station-wakeword). Перед изменением прочитай текущие правила и сохрани остальные.", "", false},
+	{"routing.rules", "Массив правил по порядку: name, route (yandex/llm/home/music_assistant), disabled, match с contains_any, contains_all_groups, contains_none, starts_with_any, regex, wake_words (ID слов из station-wakeword). Для music_assistant укажите regex с именованной группой query. Перед изменением прочитай текущие правила и сохрани остальные.", "", false},
+	{"routing.home_probe_enabled", "Правило home_devices знает общие слова: свет, розетка, штора. Если запрос не подошёл ни под одно правило, мост сверяет его с шаблонами Speech-to-Phrase через /match. Известные команды, например «включи чайник», передаются в Assist. Проверка занимает миллисекунды. QUASAR_HOME_PROBE=0 отключает её.", "QUASAR_HOME_PROBE", false},
 	{"routing.classifier.prompt", "Непустая строка: инструкция классификатора маршрута.", "", false},
 	{"routing.classifier.timeout_ms", "Тайм-аут классификации в миллисекундах: целое число 1..60000.", "", false},
 	{"routing.classifier.on_error", "Маршрут при ошибке классификатора: yandex, llm или home.", "", false},
@@ -211,6 +212,12 @@ func (c *configurationControl) setLocked(ctx context.Context, changes map[string
 			return nil, fmt.Errorf("invalid value for %s; null is only allowed for optional AirPlay values", path)
 		}
 		if err := setConfigValue(doc, path, changes[path]); err != nil {
+			return nil, err
+		}
+	}
+	if _, changed := changes["routing.rules"]; changed {
+		// Once saved in the regular rules, an absent rule means the route is disabled.
+		if err := setConfigValue(doc, "routing.music_assistant_prefixes", jsontext.Value("[]")); err != nil {
 			return nil, err
 		}
 	}

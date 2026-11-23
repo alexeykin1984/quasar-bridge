@@ -36,6 +36,7 @@ type Resolution struct {
 	Route  string
 	Answer string
 	speech string // Optional TTS text with markup, separate from the displayed answer.
+	silent bool   // no voice response at all (another speaker answers)
 }
 type Resolver interface {
 	Resolve(context.Context, string) (Resolution, error)
@@ -85,30 +86,40 @@ type nativeRequest struct {
 	soundDirective                  *soundDirective
 	soundSealed                     bool
 	expires                         *time.Timer
+	arb                             *arbClaim
 }
 type Native struct {
-	connectionScope  string
-	ctx              context.Context
-	cancel           context.CancelFunc
-	up, down         Sender
-	resolver         Resolver
-	mu               sync.Mutex
-	requests         map[string]*nativeRequest
-	tts              map[string]*nativeRequest
-	streams          map[uint32]*nativeRequest
-	blocked          map[uint32]*nativeRequest
-	wg               sync.WaitGroup
-	OnRoute          func(id, route string)
+	connectionScope string
+	ctx             context.Context
+	cancel          context.CancelFunc
+	up, down        Sender
+	resolver        Resolver
+	mu              sync.Mutex
+	requests        map[string]*nativeRequest
+	tts             map[string]*nativeRequest
+	streams         map[uint32]*nativeRequest
+	blocked         map[uint32]*nativeRequest
+	wg              sync.WaitGroup
+	OnRoute         func(id, route string)
+	// EmptyAnswer, when set, is spoken if recognition returned no text
+	// (offline: there is no Yandex to hand the empty request to).
+	EmptyAnswer string
+	// OnResult reports each resolved speaker request (text, outcome, time).
+	OnResult         func(text string, result Resolution, failed bool, took time.Duration)
 	GateText         bool
 	ShouldListen     bool
 	DecisionDelay    time.Duration
 	ProgressAfter    time.Duration
 	ProgressInterval time.Duration
+	// Arbiter, when set, lets only the speaker that heard the wake word
+	// loudest run home/LLM requests (see Arbiter).
+	Arbiter    *Arbiter
+	arbStreams map[uint32]*arbClaim
 }
 
 func NewNative(ctx context.Context, up, down Sender, resolver Resolver) *Native {
 	ctx, cancel := context.WithCancel(ctx)
-	return &Native{connectionScope: newID(), ctx: ctx, cancel: cancel, up: up, down: down, resolver: resolver, ShouldListen: true, requests: map[string]*nativeRequest{}, tts: map[string]*nativeRequest{}, streams: map[uint32]*nativeRequest{}, blocked: map[uint32]*nativeRequest{}}
+	return &Native{connectionScope: newID(), ctx: ctx, cancel: cancel, up: up, down: down, resolver: resolver, ShouldListen: true, requests: map[string]*nativeRequest{}, tts: map[string]*nativeRequest{}, streams: map[uint32]*nativeRequest{}, blocked: map[uint32]*nativeRequest{}, arbStreams: map[uint32]*arbClaim{}}
 }
 func (n *Native) Close() {
 	n.cancel()
@@ -126,6 +137,9 @@ func (n *Native) Client(ctx context.Context, k websocket.MessageType, data []byt
 		n.collectWhisperAudio(data)
 	}
 	f := wire.Decode(data, wire.ClientToServer)
+	if n.Arbiter != nil {
+		n.arbTap(f, data)
+	}
 	if f.Client == nil || f.Client.GetEvent() == nil {
 		return n.up(ctx, k, data)
 	}
@@ -220,8 +234,20 @@ func (n *Native) Client(ctx context.Context, k websocket.MessageType, data []byt
 					delete(n.streams, stream)
 				}
 			}
+			for stream, c := range n.arbStreams {
+				if c == p.arb {
+					delete(n.arbStreams, stream)
+				}
+			}
+			if p.arb != nil {
+				p.arb.stop()
+			}
 		})
 		n.requests[id] = p
+		if n.Arbiter != nil && f.Kind() == "VoiceInput" && e.GetHeader().StreamId != nil {
+			p.arb = n.Arbiter.start(n.ctx, id)
+			n.arbStreams[uint32(e.GetHeader().GetStreamId())] = p.arb
+		}
 		n.mu.Unlock()
 		if p.gated {
 			gated, err := wire.EnableApproval(f)
@@ -582,6 +608,7 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 		}
 		result := Resolution{Route: "yandex"}
 		var err error
+		started := time.Now()
 		if n.resolver != nil && strings.TrimSpace(text) != "" {
 			if routed, ok := n.resolver.(RoutedResolver); ok {
 				decision := routed.Decide(p.ctx, text)
@@ -589,8 +616,16 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 				p.listenOnStreamStart = decision.Source == "dialogue_retry"
 				n.mu.Unlock()
 				slog.Info("native_route_decision", "request", requestTag(p.id), "route", decision.Route, "source", decision.Source)
+				if decision.Route != "yandex" && p.arb != nil {
+					won, level, winner := p.arb.decide(p.ctx)
+					slog.Info("native_arbitration", "request", requestTag(p.id), "won", won, "level", level, "winner", winner)
+					if !won {
+						n.yieldTo(p, text, winner, time.Since(started))
+						return
+					}
+				}
 				stop := func() {}
-				if decision.Route != "yandex" && n.ProgressAfter > 0 {
+				if decision.Route != "yandex" && decision.Source != "music_assistant" && n.ProgressAfter > 0 {
 					stop = n.progress(p)
 				}
 				result, err = routed.ResolveDecision(p.ctx, text, decision)
@@ -598,6 +633,8 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 			} else {
 				result, err = n.resolver.Resolve(p.ctx, text)
 			}
+		} else if n.EmptyAnswer != "" && strings.TrimSpace(text) == "" {
+			result = Resolution{Route: "offline", Answer: n.EmptyAnswer}
 		}
 		if p.ctx.Err() != nil {
 			return
@@ -625,6 +662,9 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 				result.Route = "llm"
 				result.Answer = "Сейчас не получилось получить ответ локальной модели."
 			}
+		}
+		if n.OnResult != nil {
+			n.OnResult(text, result, err != nil, time.Since(started))
 		}
 		n.mu.Lock()
 		if p.canceled {
@@ -682,6 +722,9 @@ func (n *Native) sendCancel(ctx context.Context, id string) error {
 	return n.up(ctx, websocket.MessageBinary, b)
 }
 func (n *Native) reply(p *nativeRequest, result Resolution) error {
+	if result.Route == "home" {
+		reply.SuppressListening(p.ctx)
+	}
 	text := result.Answer
 	voice := text
 	speech := cmp.Or(result.speech, text)
@@ -697,7 +740,7 @@ func (n *Native) reply(p *nativeRequest, result Resolution) error {
 		requestID = p.id
 	}
 	answer := &response.TAliceResponseProto{Header: &response.TAliceResponseProto_THeader{RequestId: new(requestID), ResponseId: new(newID()), DialogId: new(p.request.GetHeader().GetDialogId()), SequenceNumber: new(p.request.GetHeader().GetSequenceNumber())}, VoiceResponse: &response.TAliceResponseProto_TVoiceResponse{OutputSpeech: &response.TAliceResponseProto_TVoiceResponse_TOutputSpeech{Text: new(voice)}, HasVoiceResponse: true}, Response: &response.TAliceResponseProto_TResponse{Cards: []*response.TAliceResponseProto_TResponse_TCard{{Type: "simple_text", Text: new(text), CardId: new(newID())}}}}
-	silentPlayback := n.hasSilentPlayback(p)
+	silentPlayback := n.hasSilentPlayback(p) || result.silent
 	answer.VoiceResponse.ShouldListen = n.ShouldListen && !silentPlayback && reply.ListeningAllowed(p.ctx)
 	if silentPlayback {
 		answer.VoiceResponse.HasVoiceResponse = false
@@ -790,4 +833,65 @@ func (n *Native) discardStale(p *nativeRequest) {
 	p.cancel()
 	n.mu.Unlock()
 	_ = n.sendCancel(n.ctx, p.id)
+}
+
+// arbTap feeds the microphone audio and the wake word end to the request's
+// arbitration claim.
+func (n *Native) arbTap(f wire.Frame, data []byte) {
+	if f.Client == nil {
+		if len(data) < 4 {
+			return
+		}
+		n.mu.Lock()
+		c := n.arbStreams[binary.BigEndian.Uint32(data)]
+		n.mu.Unlock()
+		if c != nil {
+			c.feed(data[4:])
+		}
+		return
+	}
+	sc := f.Client.GetStreamControl()
+	if sc == nil || f.Client.GetEvent() != nil {
+		return
+	}
+	n.mu.Lock()
+	c := n.arbStreams[uint32(sc.GetStreamId())]
+	if c != nil && sc.GetClose() != nil {
+		delete(n.arbStreams, uint32(sc.GetStreamId()))
+	}
+	n.mu.Unlock()
+	if c == nil {
+		return
+	}
+	if sc.GetSpotterEnd() != nil {
+		c.spotterEnd()
+	}
+	if sc.GetClose() != nil {
+		c.send()
+	}
+}
+
+// yieldTo ends a request another speaker answers: Yandex is told the request
+// is handled locally and the speaker gets an empty, silent response.
+func (n *Native) yieldTo(p *nativeRequest, text, winner string, took time.Duration) {
+	slog.Info("native_route", "request", requestTag(p.id), "route", "other_speaker", "winner", winner)
+	if n.OnResult != nil {
+		n.OnResult(text, Resolution{Route: "other_speaker", Answer: "(ответила " + cmp.Or(winner, "другая колонка") + ")"}, false, took)
+	}
+	n.mu.Lock()
+	if p.canceled {
+		n.mu.Unlock()
+		return
+	}
+	p.route = "other_speaker"
+	p.local = true
+	n.mu.Unlock()
+	if p.gated && !p.streaming {
+		if err := n.sendCancel(p.ctx, p.id); err != nil {
+			return
+		}
+	}
+	if err := n.reply(p, Resolution{Route: "other_speaker", silent: true}); err != nil {
+		slog.Warn("native_reply_failed", "request", requestTag(p.id))
+	}
 }

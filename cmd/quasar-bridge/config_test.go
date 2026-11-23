@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json/v2"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -251,5 +252,35 @@ func TestMCPExampleAndUnknownConfiguration(t *testing.T) {
 	}
 	if _, err := readConfig(configFile(t, `{"assistant_tools":{"enabled":true,"mcp_servers":[{"name":"x","url":"https://mcp.example.invalid","typo":true}]}}`)); err == nil {
 		t.Fatal("unknown MCP option accepted")
+	}
+}
+
+func TestMigrateMusicAssistantRules(t *testing.T) {
+	t.Setenv("QUASAR_MUSIC_ASSISTANT_PLAYER", "media_player.speaker")
+	for _, tc := range []struct {
+		routing string
+		phrase  string
+		want    bool
+	}{
+		{`{"rules":[]}`, "включи мою музыку Ария", true},
+		{`{"music_assistant_prefixes":["поставь мою музыку"]}`, "поставь мою музыку Ария", true},
+		{`{"music_assistant_prefixes":[],"rules":[]}`, "включи мою музыку Ария", false},
+		{`{"music_assistant_prefixes":[]}`, "включи мою музыку Ария", false},
+	} {
+		raw := []byte(`{"routing":` + tc.routing + `}`)
+		cfg := bridge.DefaultRoutingConfig()
+		if err := json.Unmarshal([]byte(tc.routing), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if err := migrateMusicAssistantRules(raw, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		policy, err := bridge.CompileRouting(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := policy.Preview(tc.phrase, "").Source == bridge.MusicAssistantRoute; got != tc.want {
+			t.Errorf("routing %s, got match %t", tc.routing, got)
+		}
 	}
 }

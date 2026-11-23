@@ -17,10 +17,12 @@ import (
 )
 
 type RoutingConfig struct {
-	Rules        []RoutingRule    `json:"rules"`
-	DefaultRoute string           `json:"default_route"`
-	Classifier   ClassifierConfig `json:"classifier"`
-	Refusal      RefusalConfig    `json:"refusal"`
+	HomeProbeEnabled             bool             `json:"home_probe_enabled"`
+	LegacyMusicAssistantPrefixes []string         `json:"music_assistant_prefixes,omitempty"`
+	Rules                        []RoutingRule    `json:"rules"`
+	DefaultRoute                 string           `json:"default_route"`
+	Classifier                   ClassifierConfig `json:"classifier"`
+	Refusal                      RefusalConfig    `json:"refusal"`
 }
 type RoutingRule struct {
 	Name     string       `json:"name"`
@@ -49,11 +51,12 @@ type RefusalConfig struct {
 	ContainsAny []string `json:"contains_any"`
 }
 type RouteDecision struct {
-	ticket   dialogue.Ticket
-	prepared bool
-	Route    string `json:"route"`
-	Rule     string `json:"rule,omitempty"`
-	Source   string `json:"source"`
+	musicQuery string
+	ticket     dialogue.Ticket
+	prepared   bool
+	Route      string `json:"route"`
+	Rule       string `json:"rule,omitempty"`
+	Source     string `json:"source"`
 }
 type compiledRule struct {
 	musicFromSite     bool // Only the unchanged shipped rule uses semantic music negation.
@@ -62,6 +65,7 @@ type compiledRule struct {
 	any, none, prefix []string
 	groups            [][]string
 	regex             *regexp.Regexp
+	queryGroup        int
 }
 
 type wakewordTagKey struct{}
@@ -76,6 +80,7 @@ func stationWakewordTag(word string) string {
 // RoutingPolicy owns normalized copies. Once compiled it is immutable and safe
 // to share across requests and existing WebSocket sessions.
 type RoutingPolicy struct {
+	homeProbeEnabled                bool
 	rules                           []compiledRule
 	defaultRoute                    string
 	classifier                      ClassifierConfig
@@ -131,8 +136,11 @@ func DefaultRoutingConfig() RoutingConfig {
 		"расскажи как ", "расскажи, как ", "расскажите как ", "расскажите, как ",
 		"сказать как ", "сказать, как ", "рассказать как ", "рассказать, как ",
 	}
+	musicRule, _ := MusicAssistantPrefixRule([]string{"включи мою музыку"})
 	return RoutingConfig{
+		HomeProbeEnabled: true,
 		Rules: []RoutingRule{
+			musicRule,
 			{Name: "bridge_updates", Route: "llm", Match: RoutingMatch{Regex: update.RequestPattern}},
 			{Name: "speaker_playback", Route: "yandex", Match: RoutingMatch{Regex: `^\s*(?:алиса[,\s]+)?(?:пожалуйста[,\s]+)?(?:хватит|стоп|пауза|останови(?:те)?|(?:останови(?:те)?|выключи(?:те)?|прекрати(?:те)?) (?:музыку|воспроизведение|песню|песни|трек|радио)|поставь(?:те)? на паузу|(?:продолжи(?:те)?|возобнови(?:те)?) (?:музыку|воспроизведение|песню|трек))[,\s]*(?:пожалуйста)?[.!?]*\s*$`}},
 			defaultMusicFromSiteRule(),
@@ -196,7 +204,7 @@ func CompileRouting(cfg RoutingConfig) (*RoutingPolicy, error) {
 	if strings.TrimSpace(cfg.Classifier.Prompt) == "" {
 		return nil, errors.New("classifier prompt must not be empty")
 	}
-	p := &RoutingPolicy{defaultRoute: cfg.DefaultDestination(), classifier: cfg.Classifier, classifierEnabled: cfg.ClassifierEnabled(), refusalEnabled: cfg.Refusal.Enabled}
+	p := &RoutingPolicy{homeProbeEnabled: cfg.HomeProbeEnabled, defaultRoute: cfg.DefaultDestination(), classifier: cfg.Classifier, classifierEnabled: cfg.ClassifierEnabled(), refusalEnabled: cfg.Refusal.Enabled}
 	names := map[string]bool{}
 	defaultMusic := defaultMusicFromSiteRule()
 	for i, rule := range cfg.Rules {
@@ -205,7 +213,7 @@ func CompileRouting(cfg RoutingConfig) (*RoutingPolicy, error) {
 			return fail("name must be nonempty and unique")
 		}
 		names[rule.Name] = true
-		if !directRoute(rule.Route) {
+		if !directRoute(rule.Route) && rule.Route != MusicAssistantRoute {
 			return fail("invalid route")
 		}
 		m := rule.Match
@@ -245,6 +253,12 @@ func CompileRouting(cfg RoutingConfig) (*RoutingPolicy, error) {
 				return fail("invalid regex")
 			}
 		}
+		if rule.Route == MusicAssistantRoute {
+			if r.regex == nil || r.regex.SubexpIndex("query") == -1 {
+				return fail("music_assistant requires a regex with the named group query")
+			}
+			r.queryGroup = r.regex.SubexpIndex("query")
+		}
 		r.musicFromSite = reflect.DeepEqual(rule, defaultMusic)
 		if !rule.Disabled {
 			p.rules = append(p.rules, r)
@@ -268,9 +282,12 @@ func CompileRouting(cfg RoutingConfig) (*RoutingPolicy, error) {
 	p.revision = fmt.Sprintf("%x", hash[:8])
 	return p, nil
 }
-func (p *RoutingPolicy) match(text, wakewordTag string) (RouteDecision, bool) {
+func (p *RoutingPolicy) match(text, wakewordTag string, musicAssistantAvailable bool) (RouteDecision, bool) {
 	lower := strings.ToLower(text)
 	for _, r := range p.rules {
+		if r.route == MusicAssistantRoute && !musicAssistantAvailable {
+			continue
+		}
 		if len(r.wakewordTags) > 0 && !slices.Contains(r.wakewordTags, wakewordTag) {
 			continue
 		}
@@ -306,6 +323,17 @@ func (p *RoutingPolicy) match(text, wakewordTag string) (RouteDecision, bool) {
 				continue
 			}
 		}
+		if r.route == MusicAssistantRoute {
+			match := r.regex.FindStringSubmatch(strings.Trim(strings.TrimSpace(text), " .!?"))
+			if match == nil {
+				continue
+			}
+			query := musicAssistantQuery(match[r.queryGroup])
+			if query == "" {
+				continue
+			}
+			return RouteDecision{Route: "music", Rule: r.name, Source: MusicAssistantRoute, musicQuery: query}, true
+		}
 		if r.regex != nil && !r.regex.MatchString(text) {
 			continue
 		}
@@ -324,7 +352,7 @@ func (p *RoutingPolicy) Preview(text, wakeWord string) RouteDecision {
 	if wakeWord != "" {
 		tag = stationWakewordTag(wakeWord)
 	}
-	if decision, ok := p.match(text, tag); ok {
+	if decision, ok := p.match(text, tag, true); ok {
 		return decision
 	}
 	if p.classifierEnabled {

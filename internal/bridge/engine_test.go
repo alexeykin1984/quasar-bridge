@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"errors"
+	"github.com/coder/websocket"
 	"strings"
 	"testing"
 
@@ -153,5 +154,80 @@ func TestHistoryQuestionNeverExecutesQuotedHomeCommand(t *testing.T) {
 		if err != nil || result.Route != "llm" {
 			t.Fatalf("query %q: %+v %v", query, result, err)
 		}
+	}
+}
+
+func TestHomeMarkupAnswerIsSpokenAsSound(t *testing.T) {
+	e := Engine{Home: homeFunc(func(context.Context, string) (string, error) {
+		return `<speaker audio="alice-sounds-things-switch-1.opus">`, nil
+	})}
+	got, err := e.Resolve(t.Context(), "Включи свет в кабинете")
+	if err != nil || got.Route != "home" || got.Answer != "" || got.speech != `<speaker audio="alice-sounds-things-switch-1.opus">` {
+		t.Fatalf("result=%+v speech=%q err=%v", got, got.speech, err)
+	}
+}
+
+func TestNativeHomeSoundMarkupReachesTTS(t *testing.T) {
+	const mark = `<speaker audio="alice-sounds-things-switch-1.opus">`
+	n, up, down := soundSession(t, resolverFunc(func(context.Context, string) (Resolution, error) {
+		return Resolution{Route: "home", speech: mark}, nil
+	}))
+	defer n.Close()
+	if err := n.Client(t.Context(), websocket.MessageBinary, soundInput("home-sound")); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if r := nextSoundFrame(t, down).Server.GetEvent().GetAliceResponse(); r != nil {
+			if r.GetVoiceResponse().GetOutputSpeech().GetText() != "" {
+				t.Fatalf("visible text=%q", r.GetVoiceResponse().GetOutputSpeech().GetText())
+			}
+			break
+		}
+	}
+	for {
+		if tts := nextSoundFrame(t, up).Client.GetEvent().GetTtsGenerate(); tts != nil {
+			if tts.GetText() != mark {
+				t.Fatalf("tts=%q", tts.GetText())
+			}
+			return
+		}
+	}
+}
+
+func TestReconRedactsSecrets(t *testing.T) {
+	got := redactJSON([]byte(`{"event":{"payload":{"auth_token":"SECRET","oauth_token":"X","text":"включи свет","uuid":"u","nested":[{"DeviceId":"d","ok":1}]}}}`))
+	for _, bad := range []string{"SECRET", `"X"`, `"u"`, `"d"`} {
+		if strings.Contains(got, bad) {
+			t.Fatalf("secret leaked: %s", got)
+		}
+	}
+	if !strings.Contains(got, "включи свет") {
+		t.Fatalf("text lost: %s", got)
+	}
+}
+
+func TestEngineShortPromptReplacesAssistantPrompt(t *testing.T) {
+	var got []llm.Message
+	e := Engine{ShortPrompt: "коротко", LLM: completionFunc(func(_ context.Context, m []llm.Message, structured bool) (string, error) {
+		got = m
+		return "<think>x</think> Певица.", nil
+	})}
+	r, err := e.Fallback(t.Context(), "кто такая Алла Пугачёва")
+	if err != nil || r.Answer != "Певица." || len(got) != 2 || got[0].Content != "коротко" {
+		t.Fatalf("r=%+v err=%v msgs=%v", r, err, got)
+	}
+}
+
+func TestEngineShortPromptStripsModelAddress(t *testing.T) {
+	var got []llm.Message
+	e := Engine{ShortPrompt: "коротко", StripPrefixes: DefaultStripPrefixes(), LLM: completionFunc(func(_ context.Context, m []llm.Message, structured bool) (string, error) {
+		got = m
+		return "Из-за рассеяния света.", nil
+	})}
+	if _, err := e.Fallback(t.Context(), "Алиса спроси нейросеть почему небо голубое"); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[1].Content != "почему небо голубое" {
+		t.Fatalf("user message=%q", got[len(got)-1].Content)
 	}
 }

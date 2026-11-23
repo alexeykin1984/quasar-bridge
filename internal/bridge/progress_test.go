@@ -20,9 +20,15 @@ import (
 	"quasarbridge/internal/wire"
 )
 
-type delayedRoute struct{ release <-chan struct{} }
+type delayedRoute struct {
+	release <-chan struct{}
+	route   string
+}
 
 func (d delayedRoute) Decide(context.Context, string) RouteDecision {
+	if d.route != "" {
+		return RouteDecision{Route: d.route}
+	}
 	return RouteDecision{Route: "llm"}
 }
 func (d delayedRoute) Resolve(ctx context.Context, s string) (Resolution, error) {
@@ -33,20 +39,21 @@ func (d delayedRoute) ResolveDecision(ctx context.Context, s string, r RouteDeci
 	case <-ctx.Done():
 		return Resolution{}, ctx.Err()
 	case <-d.release:
-		return Resolution{Route: "llm", Answer: "Готовый ответ"}, nil
+		return Resolution{Route: r.Route, Answer: "Готовый ответ"}, nil
 	}
 }
 func TestSlowLocalRequestUsesDeferredResponses(t *testing.T) {
 	for _, finalStream := range []uint32{72, 88} {
 		for _, omitID := range []bool{false, true} {
 			for _, voice := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%d/omit_id=%v/voice=%v", finalStream, omitID, voice), func(t *testing.T) { testSlowLocalRequest(t, finalStream, omitID, voice, true) })
+				t.Run(fmt.Sprintf("%d/omit_id=%v/voice=%v", finalStream, omitID, voice), func(t *testing.T) { testSlowLocalRequest(t, finalStream, omitID, voice, true, "llm") })
 			}
 		}
 	}
-	t.Run("listening_disabled", func(t *testing.T) { testSlowLocalRequest(t, 72, false, true, false) })
+	t.Run("listening_disabled", func(t *testing.T) { testSlowLocalRequest(t, 72, false, true, false, "llm") })
+	t.Run("home", func(t *testing.T) { testSlowLocalRequest(t, 72, false, true, true, "home") })
 }
-func testSlowLocalRequest(t *testing.T, finalStream uint32, omitID, voice, shouldListen bool) {
+func testSlowLocalRequest(t *testing.T, finalStream uint32, omitID, voice, shouldListen bool, route string) {
 	release := make(chan struct{})
 	down := make(chan wire.Frame, 20)
 	up := make(chan wire.Frame, 20)
@@ -56,7 +63,7 @@ func testSlowLocalRequest(t *testing.T, finalStream uint32, omitID, voice, shoul
 	}, func(ctx context.Context, k websocket.MessageType, b []byte) error {
 		down <- wire.Decode(b, wire.ServerToClient)
 		return nil
-	}, delayedRoute{release})
+	}, delayedRoute{release: release, route: route})
 	defer n.Close()
 	n.ShouldListen = shouldListen
 	n.ProgressAfter = 5 * time.Millisecond
@@ -134,8 +141,9 @@ func testSlowLocalRequest(t *testing.T, finalStream uint32, omitID, voice, shoul
 		f := next()
 		r := f.Server.GetEvent().GetDeferredAliceResponse()
 		if r != nil && r.GetIsLast() {
-			if got := r.GetBaseResponse().GetShouldListen(); got != shouldListen {
-				t.Fatalf("final answer should_listen=%v, want %v", got, shouldListen)
+			wantListen := shouldListen && route != "home"
+			if got := r.GetBaseResponse().GetShouldListen(); got != wantListen {
+				t.Fatalf("final answer should_listen=%v, want %v", got, wantListen)
 			}
 			unknown := r.GetBaseResponse().ProtoReflect().GetUnknown()
 			num, typ, count := protowire.ConsumeTag(unknown)
@@ -218,7 +226,7 @@ func TestProgressCancellationStopsWithoutFinalAnswer(t *testing.T) {
 	n := NewNative(t.Context(), func(context.Context, websocket.MessageType, []byte) error { return nil }, func(_ context.Context, _ websocket.MessageType, b []byte) error {
 		down <- wire.Decode(b, wire.ServerToClient)
 		return nil
-	}, delayedRoute{release})
+	}, delayedRoute{release: release})
 	n.ProgressAfter = time.Millisecond
 	n.ProgressInterval = time.Millisecond
 	input := &client.TClientMessage{Message: &client.TClientMessage_Event{Event: &client.TClientMessage_TEvent{Header: &header.TEventHeader{MessageId: "cancel-test"}, Event: &client.TClientMessage_TEvent_TextInput{TextInput: &request.TAliceRequestProto{Request: &request.TAliceRequestProto_TRequest{Event: &common.TEvent{Text: new("история")}}}}}}}

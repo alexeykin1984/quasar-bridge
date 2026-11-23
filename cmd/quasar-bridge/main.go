@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -156,7 +157,11 @@ func main() {
 	}
 	var clientCount, serverCount atomic.Int64
 	subscriptions := new(bridge.SubscriptionMonitor)
-	proxy := &bridge.Proxy{Subscriptions: subscriptions, Upstream: cfg.Upstream, Observer: func(direction string, kind websocket.MessageType, data []byte) {
+	reconOn := os.Getenv("QUASAR_RECON") == "1"
+	proxy := &bridge.Proxy{Subscriptions: subscriptions, Upstream: cfg.Upstream, Offline: os.Getenv("QUASAR_RECON_OFFLINE") == "1", Observer: func(direction string, kind websocket.MessageType, data []byte) {
+		if reconOn {
+			bridge.ReconFrame(direction, kind, data)
+		}
 		d := wire.ClientToServer
 		var count int64
 		if direction == "server" {
@@ -259,6 +264,39 @@ func main() {
 		hc = &home.Controller{Tools: &home.MCP{URL: endpoint}, Planner: lc}
 		engine.Home = hc
 	}
+	// Assist: home commands go to the HA conversation API first (sentence
+	// matching, no LLM); unrecognised phrases fall back to the MCP controller.
+	var assist *home.Assist
+	if base := os.Getenv("QUASAR_HOME_ASSIST_URL"); base != "" {
+		language := os.Getenv("QUASAR_HOME_ASSIST_LANGUAGE")
+		if language == "" {
+			language = "ru"
+		}
+		assist = &home.Assist{URL: base, Token: os.Getenv("QUASAR_HOME_ASSIST_TOKEN"), AgentID: os.Getenv("QUASAR_HOME_ASSIST_AGENT"), Language: language, DeviceID: os.Getenv("QUASAR_HOME_ASSIST_DEVICE_ID"), Quiet: os.Getenv("QUASAR_HOME_ASSIST_QUIET") == "1", QuietSound: os.Getenv("QUASAR_HOME_ASSIST_QUIET_SOUND")}
+		if hc != nil && os.Getenv("QUASAR_HOME_ASSIST_FALLBACK") != "none" {
+			assist.Fallback = hc
+		}
+		if helper := os.Getenv("QUASAR_OFFLINE_HELPER"); helper != "" {
+			assist.Matcher = helperMatcher(helper, os.Getenv("QUASAR_OFFLINE_SECRET"))
+			engine.HomeProbe = assist.Matcher
+		}
+		engine.Home = assist
+		if player := os.Getenv("QUASAR_MUSIC_ASSISTANT_PLAYER"); player != "" {
+			engine.PlayArtist = func(ctx context.Context, artist string) error {
+				return assist.PlayMusicAssistant(ctx, player, artist)
+			}
+			if airPlay != nil {
+				airPlay.controlMusicAssistant = func(ctx context.Context, direction string) (bool, error) {
+					return assist.ControlMusicAssistantPlayback(ctx, player, direction)
+				}
+			}
+		}
+	}
+	if os.Getenv("QUASAR_LLM_SHORT") == "1" {
+		engine.ShortPrompt = bridge.ShortLLMPrompt
+	}
+	var offlineSTT atomic.Pointer[string]
+	esp := startESPHome(ctx, cfg.Mode == "hybrid" && *query == "" && !*check && *route == "", assist, engine)
 	if cfg.AssistantTools.Enabled {
 		source := func() journal.Config {
 			c := logs.Config()
@@ -316,6 +354,17 @@ func main() {
 				writeLLMProviderError(os.Stderr, err)
 				os.Exit(1)
 			}
+			if assist != nil {
+				answer, err := assist.Process(ctx, "который час")
+				if err != nil && !errors.Is(err, home.ErrAssistNoMatch) && !errors.Is(err, home.ErrAssistFailed) {
+					slog.Error("Home Assistant Assist check failed", "error", err)
+					os.Exit(1)
+				}
+				fmt.Printf("LLM: ok; Home Assistant Assist: ok (%s)\n", answer)
+				if hc == nil {
+					return
+				}
+			}
 			if hc == nil {
 				fmt.Println("LLM: ok; Home Assistant: disabled")
 				return
@@ -362,8 +411,47 @@ func main() {
 			}()
 		}
 
+		// Several speakers heard one wake word: only the loudest runs local requests.
+		var arbiter *bridge.Arbiter
+		if helper := os.Getenv("QUASAR_OFFLINE_HELPER"); helper != "" && os.Getenv("QUASAR_ARBITER") != "0" {
+			station := cmp.Or(os.Getenv("QUASAR_ESPHOME_FRIENDLY_NAME"), os.Getenv("QUASAR_HOME_ASSIST_DEVICE_ID"), "speaker")
+			arbiter = bridge.NewArbiter(helper, os.Getenv("QUASAR_OFFLINE_SECRET"), station)
+		}
+		if helper := os.Getenv("QUASAR_OFFLINE_HELPER"); helper != "" {
+			offline := bridge.OfflineResolver{Engine: engine, Answer: os.Getenv("QUASAR_OFFLINE_ANSWER"), UseLLM: os.Getenv("QUASAR_OFFLINE_LLM") != "0"}
+			proxy.OfflineDial = 5 * time.Second
+			proxy.UpstreamProbe = 3 * time.Second
+			proxy.OfflineForce = os.Getenv("QUASAR_OFFLINE_FORCE") == "1"
+			proxy.OfflineSession = func(ctx context.Context, down bridge.Sender) bridge.Session {
+				local := bridge.NewLocalServer(ctx, helper, os.Getenv("QUASAR_OFFLINE_SECRET"))
+				n := bridge.NewNative(ctx, local.Up, down, offline)
+				n.GateText = false
+				// No follow-up listening offline: every command starts with the
+				// wake word, which LocalServer cuts off at SpotterEnd.
+				n.ShouldListen = false
+				n.EmptyAnswer = "Не расслышала."
+				n.Arbiter = arbiter
+				// the local LLM may take 10+ s: keep the speaker waiting
+				n.ProgressAfter = 2 * time.Second
+				n.ProgressInterval = 4 * time.Second
+				if esp != nil {
+					local.OnRecognition = func(status string) { offlineSTT.Store(&status) }
+					n.OnResult = func(text string, r bridge.Resolution, failed bool, took time.Duration) {
+						esp.Record(text, r.Route, r.Answer, failed, took)
+					}
+				}
+				local.Attach(n)
+				return n
+			}
+		}
 		proxy.NewSession = func(ctx context.Context, up, down bridge.Sender) bridge.Session {
 			n := bridge.NewNative(ctx, up, down, engine)
+			n.Arbiter = arbiter
+			if esp != nil {
+				n.OnResult = func(text string, r bridge.Resolution, failed bool, took time.Duration) {
+					esp.Record(text, r.Route, r.Answer, failed, took)
+				}
+			}
 			n.GateText = false
 			n.ShouldListen = cfg.ListenAfterReply
 			if cfg.LocalProgress.Enabled {
@@ -373,6 +461,9 @@ func main() {
 
 			return n
 		}
+	}
+	if esp != nil {
+		go monitorESPHome(ctx, esp, proxy, os.Getenv("QUASAR_OFFLINE_HELPER"), &offlineSTT)
 	}
 	mux := http.NewServeMux()
 	if musicQueue != nil {
@@ -390,7 +481,7 @@ func main() {
 	var panel *diagnosticsListener
 	status := func() map[string]any {
 		state := engine.RoutingStatus()
-		return map[string]any{"status": "ok", "mode": cfg.Mode, "airplay": airPlayHealth(airPlay), "client_frames": clientCount.Load(), "server_frames": serverCount.Load(), "routing_revision": state.Revision, "routing_rules": state.ActiveRules, "routing_classifier_enabled": state.ClassifierEnabled, "routing_default_route": state.DefaultRoute, "conversation_log_enabled": logs.Enabled(), "conversation_log_failures": logs.Failures(), "assistant_tools_enabled": cfg.AssistantTools.Enabled, "dialogue_context_enabled": cfg.DialogueContext.Enabled && cfg.Mode == "hybrid", "home_assistant_enabled": hc != nil && cfg.Mode == "hybrid", "mcp_servers_configured": mcpConfigured, "music_playback_enabled": musicQueue != nil, "speaker_subscriptions": subscriptions.Snapshot()}
+		return map[string]any{"status": "ok", "mode": cfg.Mode, "airplay": airPlayHealth(airPlay), "client_frames": clientCount.Load(), "server_frames": serverCount.Load(), "routing_revision": state.Revision, "routing_rules": state.ActiveRules, "routing_classifier_enabled": state.ClassifierEnabled, "routing_default_route": state.DefaultRoute, "conversation_log_enabled": logs.Enabled(), "conversation_log_failures": logs.Failures(), "assistant_tools_enabled": cfg.AssistantTools.Enabled, "dialogue_context_enabled": cfg.DialogueContext.Enabled && cfg.Mode == "hybrid", "home_assistant_enabled": (hc != nil || assist != nil) && cfg.Mode == "hybrid", "home_assistant_assist": assist != nil, "home_assistant_assist_fallback": assist != nil && assist.Fallback != nil, "mcp_servers_configured": mcpConfigured, "music_playback_enabled": musicQueue != nil, "speaker_subscriptions": subscriptions.Snapshot()}
 	}
 	panelStatus := func() map[string]any {
 		result := status()

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"log/slog"
 	"quasarbridge/internal/configvoice"
 	"quasarbridge/internal/dialogue"
 	"strings"
@@ -42,10 +43,22 @@ type Engine struct {
 	LLM           Completer
 	Assistant     Completer
 	Home          HomeHandler
-	Playback      PlaybackController
-	Music         MusicStarter
-	Dialogue      *dialogue.Store
-	TTSMarkup     bool
+	// ShortPrompt, when set, replaces the assistant prompt, dialogue history
+	// and tools for LLM answers (a small local model answers several times
+	// faster: ~8 s instead of ~40 s).
+	ShortPrompt string
+	// HomeOff sends home commands to Yandex at runtime (ESPHome switch).
+	HomeOff atomic.Bool
+	// HomeProbe, when set, is asked about phrases no routing rule matched:
+	// a non-empty answer (a known HA command sentence) routes them home, so
+	// devices missing from the home_devices keywords («чайник») still go to
+	// HA instead of the default route.
+	HomeProbe  func(context.Context, string) string
+	Playback   PlaybackController
+	Music      MusicStarter
+	PlayArtist func(context.Context, string) error
+	Dialogue   *dialogue.Store
+	TTSMarkup  bool
 	// StripPrefixes are model addresses removed only from outbound requests.
 	// An empty list disables stripping.
 	StripPrefixes []string
@@ -154,6 +167,20 @@ func (e *Engine) ResolveDecision(ctx context.Context, text string, decision Rout
 		result.Answer = answer
 		return result, err
 	case "music":
+		if decision.Source == "music_assistant" && e.PlayArtist != nil {
+			artist := decision.musicQuery
+			if artist == "" {
+				return result, errors.New("missing Music Assistant artist")
+			}
+			reply.SuppressListening(ctx)
+			if err := e.PlayArtist(ctx, artist); err != nil {
+				slog.Warn("music_assistant_play_failed", "error", err)
+				return result, err
+			}
+			result.Answer = "Включаю " + artist + "."
+			result.silent = true
+			return result, nil
+		}
 		if e.Music == nil {
 			return result, errors.New("music playback is unavailable")
 		}
@@ -195,6 +222,12 @@ func (e *Engine) ResolveDecision(ctx context.Context, text string, decision Rout
 			return result, context.Canceled
 		}
 		result.Answer = answer
+		if strings.Contains(answer, "<speaker") {
+			// TTS markup from the home handler (e.g. a confirmation sound):
+			// speak it as is, show plain text.
+			result.Answer = strings.Join(strings.Fields(ttsMarkup.ReplaceAllString(answer, "$1")), " ")
+			result.speech = answer
+		}
 		return result, err
 	case "llm":
 		return e.Fallback(ctx, text)
@@ -226,6 +259,11 @@ func (e *Engine) Fallback(ctx context.Context, text string) (Resolution, error) 
 	messages = append(messages, snapshot.Messages...)
 	messages = append(messages, llm.Message{Role: "user", Content: text})
 	messages = e.modelMessages(messages)
+	if e.ShortPrompt != "" && e.LLM != nil {
+		answerer = e.LLM
+		// strip «Алиса, спроси нейросеть» like the regular path does
+		messages = e.modelMessages([]llm.Message{{Role: "system", Content: e.ShortPrompt}, {Role: "user", Content: text}})
+	}
 	private := snapshot.PrivateHistory
 	var answer string
 	var err error
@@ -242,6 +280,9 @@ func (e *Engine) Fallback(ctx context.Context, text string) (Resolution, error) 
 	if err != nil {
 		r.Answer = answer
 		return r, err
+	}
+	if e.ShortPrompt != "" {
+		answer = strings.TrimSpace(thinkBlock.ReplaceAllString(answer, ""))
 	}
 	r.setModelAnswer(answer, e.TTSMarkup)
 	if !e.dialogue().Commit(ctx, ticket, text, r.Answer, private) {
@@ -289,7 +330,7 @@ func (e *Engine) Decide(ctx context.Context, text string) (decision RouteDecisio
 	ctx, snapshot, ticket := e.dialogue().Start(ctx)
 	defer func() {
 		// Choose the cloud path before Native can start local progress/TTS.
-		if decision.Route == "home" && e.Home == nil {
+		if decision.Route == "home" && (e.Home == nil || e.HomeOff.Load()) {
 			decision.Route = "yandex"
 			decision.Source = "home_disabled"
 		}
@@ -322,7 +363,7 @@ func (e *Engine) Decide(ctx context.Context, text string) (decision RouteDecisio
 		return RouteDecision{Route: "playback", Source: "playback"}
 	}
 	wakewordTag, _ := ctx.Value(wakewordTagKey{}).(string)
-	if d, ok := p.match(text, wakewordTag); ok {
+	if d, ok := p.match(text, wakewordTag, e.PlayArtist != nil); ok {
 		if d.Route == "llm" && e.Music != nil && e.Music.CanStartMusic(text) {
 			d.Route = "music"
 		}
@@ -330,6 +371,9 @@ func (e *Engine) Decide(ctx context.Context, text string) (decision RouteDecisio
 	}
 	if len(snapshot.Messages) > 0 && dialogue.IsFollowup(text) {
 		return RouteDecision{Route: snapshot.Route, Source: "dialogue"}
+	}
+	if p.homeProbeEnabled && e.HomeProbe != nil && e.Home != nil && !e.HomeOff.Load() && e.HomeProbe(ctx, text) != "" {
+		return RouteDecision{Route: "home", Source: "home_match"}
 	}
 	if !p.classifierEnabled {
 		return RouteDecision{Route: p.defaultRoute, Source: "default"}

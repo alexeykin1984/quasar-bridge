@@ -166,17 +166,19 @@ func TestNativeAggregateDiagnosticsAreBoundedPerRequest(t *testing.T) {
 
 func TestNativeListenAfterReply(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		set  *bool
-		want bool
+		name  string
+		route string
+		set   *bool
+		want  bool
 	}{
-		{"default", nil, true},
-		{"enabled", new(true), true},
-		{"disabled", new(false), false},
+		{"default", "llm", nil, true},
+		{"enabled", "llm", new(true), true},
+		{"disabled", "llm", new(false), false},
+		{"home", "home", new(true), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, _, down := soundSession(t, resolverFunc(func(context.Context, string) (Resolution, error) {
-				return Resolution{Route: "llm", Answer: "Готово."}, nil
+				return Resolution{Route: tc.route, Answer: "Готово."}, nil
 			}))
 			if tc.set != nil {
 				n.ShouldListen = *tc.set

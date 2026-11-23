@@ -33,6 +33,13 @@
   "routing": {
     "rules": [
       {
+        "name": "my_music",
+        "route": "music_assistant",
+        "match": {
+          "regex": "^\\s*(?:алиса[\\s,]+)?(?:включи\\s+мою\\s+музыку)[\\s,:]+(?P<query>[\\pL\\pN][\\pL\\pN\\s&'’().,!-]{0,99})$"
+        }
+      },
+      {
         "name": "bridge_updates",
         "route": "llm",
         "match": {

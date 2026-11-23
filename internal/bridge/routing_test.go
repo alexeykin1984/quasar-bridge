@@ -309,7 +309,7 @@ func TestSpeakerPlaybackControlSkipsClassifier(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, text := range []string{"Объясни слово хватит", "Не останавливай музыку", "Хватит ли памяти для модели", "Поставь таймер на паузу", "Включи свет", "Поставь музыку с сайта audio.example/music"} {
-		if d, ok := p.match(text, ""); ok && d.Rule == "speaker_playback" {
+		if d, ok := p.match(text, "", true); ok && d.Rule == "speaker_playback" {
 			t.Errorf("false speaker control: %q", text)
 		}
 	}

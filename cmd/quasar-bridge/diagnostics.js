@@ -35,7 +35,7 @@ function message(id, text = "", error = false) {
   node.hidden = !text;
 }
 function routeName(route) {
-  return ({ yandex: "Алиса", llm: "Модель", home: "Умный дом", music: "Музыка", playback: "Управление воспроизведением", airplay: "AirPlay", diagnostics: "Веб-интерфейс", classify: "Классификатор", proxy: "Прокси", observe: "Наблюдение" })[route] || route || "Не определён";
+  return ({ yandex: "Алиса", llm: "Модель", home: "Умный дом", music: "Музыка", music_assistant: "Music Assistant", playback: "Управление воспроизведением", airplay: "AirPlay", diagnostics: "Веб-интерфейс", classify: "Классификатор", proxy: "Прокси", observe: "Наблюдение" })[route] || route || "Не определён";
 }
 function timeText(value) {
   const date = new Date(value);

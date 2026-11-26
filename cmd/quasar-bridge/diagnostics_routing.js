@@ -2,6 +2,7 @@
 
 const routingView = { data: null, busy: false, editing: null, revision: "", testVersion: 0, previewVersion: 0 };
 const defaultRuleLabels = new Map([
+  ["my_music", "Моя музыка"],
   ["bridge_updates", "Обновления Bridge"], ["speaker_playback", "Управление плеером"],
   ["music_from_site", "Музыка с сайта"], ["assistant_readonly", "Справка и история диалога"],
   ["tts_whisper", "Шёпот Алисы"], ["tts_markup", "Голоса и звуковые эффекты"],
@@ -17,8 +18,26 @@ const ruleFields = [
   ["regex", "Регулярное выражение Go"]
 ];
 
-function routeOptions(select) {
-  select.replaceChildren(...["yandex", "llm", "home"].map(route => new Option(routeName(route), route)));
+const musicAssistantRoute = "music_assistant";
+const musicAssistantPattern = String.raw`^\s*(?:алиса[\s,]+)?включи\s+мою\s+музыку[\s,:]+(?P<query>[\pL\pN][\pL\pN\s&'’().,!-]{0,99})$`;
+
+function routeOptions(select, routes) {
+  select.replaceChildren(...routes.map(route => new Option(routeName(route), route)));
+}
+
+function updateMusicAssistantFields(fillExample = false) {
+  const musicAssistant = byId("rule-route").value === musicAssistantRoute;
+  byId("rule-music-assistant-help").hidden = !musicAssistant;
+  const regex = byId("condition-regex");
+  regex.required = musicAssistant;
+  byId("rule-phrase").placeholder = musicAssistant ? "Например, включи мою музыку Alphaville" : "Например, включи свет на кухне";
+  if (!musicAssistant) return;
+  byId("rule-extra").open = true;
+  if (fillExample && !regex.value.trim()) regex.value = musicAssistantPattern;
+}
+
+function decisionHandler(decision) {
+  return routeName(decision.source === musicAssistantRoute ? musicAssistantRoute : decision.route);
 }
 
 function showRouting() {
@@ -121,8 +140,8 @@ async function testLiveRoute() {
   try {
     const result = await post("api/decide", { text: byId("routing-phrase").value.trim(), wake_word: byId("routing-wake").value.trim() }, 80000);
     if (version !== routingView.testVersion) return;
-    const source = sourceNames[result.source] || result.source;
-    message("routing-live-result", [routeName(result.route), source, result.rule && ruleLabel(result.rule)].filter(Boolean).join(" · "));
+    const source = result.source === musicAssistantRoute ? "" : sourceNames[result.source] || result.source;
+    message("routing-live-result", [decisionHandler(result), source, result.rule && ruleLabel(result.rule)].filter(Boolean).join(" · "));
   } catch (error) { if (version === routingView.testVersion) message("routing-live-result", error.message, true); }
   finally { button.disabled = false; }
 }
@@ -136,7 +155,7 @@ function renderRouteComparison(id, { active, saved }) {
     let reason = sourceNames[decision.source] || decision.source;
     if (decision.rule) reason = "Совпало правило «" + ruleLabel(decision.rule) + "».";
     else if (decision.route === "classify") reason = "В реальном запросе обработчика выберет модель.";
-    section.append(element("h3", "", title), element("strong", "", routeName(decision.route)), element("p", "small muted", reason));
+    section.append(element("h3", "", title), element("strong", "", decisionHandler(decision)), element("p", "small muted", reason));
     return section;
   }));
   output.hidden = false;
@@ -184,6 +203,7 @@ function openRule(rule) {
   (rule?.match.contains_all_groups || []).forEach(addRuleGroup);
   byId("rule-delete").hidden = !rule;
   byId("rule-preview").reset();
+  updateMusicAssistantFields();
   resetRulePreview();
   message("rule-error");
   byId("rule-dialog").showModal();
@@ -209,7 +229,11 @@ function readRuleDraft() {
   if (!Object.keys(match).some(key => key !== "contains_none")) {
     throw new Error("Добавьте фразу, начало фразы, группу, слово активации или регулярное выражение.");
   }
-  return { name, route: byId("rule-route").value, disabled: !byId("rule-enabled").checked, match };
+  const route = byId("rule-route").value;
+  if (route === musicAssistantRoute && !match.regex) {
+    throw new Error("Укажите регулярное выражение с группой query для названия музыки.");
+  }
+  return { name, route, disabled: !byId("rule-enabled").checked, match };
 }
 
 function resetRulePreview() {
@@ -236,6 +260,9 @@ async function previewRule(event) {
 }
 
 function ruleErrorText(error) {
+  if (error.message.includes("requires a regex with the named group query")) {
+    return "Добавьте в регулярное выражение именованную группу query для названия музыки.";
+  }
   return error.message.includes("invalid regex") ? "Проверьте синтаксис регулярного выражения Go." : error.message;
 }
 
@@ -287,8 +314,10 @@ async function changeRouting(endpoint, body) {
 }
 
 function setupRouting() {
-  routeOptions(byId("default-route"));
-  routeOptions(byId("rule-route"));
+  const defaultRoutes = ["yandex", "llm", "home"];
+  routeOptions(byId("default-route"), defaultRoutes);
+  routeOptions(byId("rule-route"), [...defaultRoutes, musicAssistantRoute]);
+  byId("rule-route").addEventListener("change", () => updateMusicAssistantFields(true));
   for (const [key, title] of ruleFields) {
     const label = element("label", "", title);
     const field = element("textarea"); field.id = "condition-" + key; field.rows = 2;

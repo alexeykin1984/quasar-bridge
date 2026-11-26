@@ -132,7 +132,7 @@ func registerDiagnosticsAPI(mux *http.ServeMux, control diagnosticControl) {
 			return
 		}
 		decision := policy.Preview(draft.Text, draft.WakeWord)
-		writeDiagnosticJSON(w, http.StatusOK, map[string]bool{"matched": decision.Source == "rule"})
+		writeDiagnosticJSON(w, http.StatusOK, map[string]bool{"matched": decision.Source == "rule" || decision.Source == bridge.MusicAssistantRoute})
 	})
 	register("POST /diagnostics/api/routing/rule", func(w http.ResponseWriter, r *http.Request) {
 		var mutation assistant.RoutingMutation

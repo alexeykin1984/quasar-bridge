@@ -295,6 +295,14 @@ func main() {
 		engine.Home = assist
 		if player := os.Getenv("QUASAR_MUSIC_ASSISTANT_PLAYER"); player != "" {
 			engine.PlayArtist = func(ctx context.Context, artist string) error {
+				if airPlay != nil {
+					if _, err := airPlay.Control(ctx, "start"); err != nil {
+						return fmt.Errorf("start AirPlay for Music Assistant: %w", err)
+					}
+					if err := assist.WaitForMusicAssistantPlayer(ctx, player); err != nil {
+						return err
+					}
+				}
 				return assist.PlayMusicAssistant(ctx, player, artist)
 			}
 			if airPlay != nil {

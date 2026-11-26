@@ -145,25 +145,55 @@ func (a *Assist) ControlMusicAssistantPlayback(ctx context.Context, player, dire
 	}
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
-	endpoint := strings.TrimRight(a.URL, "/") + "/api/states/" + player
-	resp, err := a.musicPlayerRequest(ctx, http.MethodGet, endpoint, nil)
+	state, err := a.musicPlayerState(ctx, player)
 	if err != nil {
 		return false, nil
 	}
-	var state struct {
-		State string `json:"state"`
-	}
-	err = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&state)
-	resp.Body.Close()
-	if err != nil || resp.StatusCode != http.StatusOK {
-		return false, nil
-	}
-	switch state.State {
+	switch state {
 	case "playing", "paused", "buffering":
 		return true, a.callMusicPlayerService(ctx, service, map[string]string{"entity_id": player})
 	default:
 		return false, nil
 	}
+}
+
+// WaitForMusicAssistantPlayer allows discovery to catch up after AirPlay starts.
+func (a *Assist) WaitForMusicAssistantPlayer(ctx context.Context, player string) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		state, err := a.musicPlayerState(ctx, player)
+		if err != nil {
+			return fmt.Errorf("check Music Assistant player: %w", err)
+		}
+		if state != "" && state != "unavailable" && state != "unknown" {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("wait for Music Assistant player: %w", ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+func (a *Assist) musicPlayerState(ctx context.Context, player string) (string, error) {
+	endpoint := strings.TrimRight(a.URL, "/") + "/api/states/" + player
+	resp, err := a.musicPlayerRequest(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("Home Assistant player state returned HTTP %d", resp.StatusCode)
+	}
+	var state struct {
+		State string `json:"state"`
+	}
+	err = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&state)
+	return state.State, err
 }
 
 func (a *Assist) callMusicPlayerService(ctx context.Context, service string, values map[string]string) error {

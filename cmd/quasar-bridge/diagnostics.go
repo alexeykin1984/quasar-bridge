@@ -19,6 +19,15 @@ var diagnosticsHTML string
 //go:embed diagnostics.js
 var diagnosticsJS string
 
+//go:embed diagnostics_routing.js
+var routingJS string
+
+//go:embed diagnostics_account.js
+var accountJS string
+
+//go:embed diagnostics_theme.js
+var themeJS string
+
 //go:embed diagnostics.css
 var diagnosticsCSS string
 
@@ -31,6 +40,7 @@ type diagnosticLog struct {
 	cursor  int64
 	run     string
 	partial bool
+	packets diagnosticPackets
 }
 
 func newDiagnosticLog(limit int) *diagnosticLog {
@@ -105,6 +115,10 @@ func registerDiagnostics(mux *http.ServeMux, logs *diagnosticLog, status func() 
 	for _, asset := range []struct{ path, contentType, body string }{
 		{"/diagnostics/{$}", "text/html; charset=utf-8", diagnosticsHTML},
 		{"/diagnostics/app.js", "text/javascript; charset=utf-8", diagnosticsJS},
+		{"/diagnostics/routing.js", "text/javascript; charset=utf-8", routingJS},
+		{"/diagnostics/account.js", "text/javascript; charset=utf-8", accountJS},
+		{"/diagnostics/callback.js", "text/javascript; charset=utf-8", callbackJS},
+		{"/diagnostics/theme.js", "text/javascript; charset=utf-8", themeJS},
 		{"/diagnostics/app.css", "text/css; charset=utf-8", diagnosticsCSS},
 	} {
 		mux.HandleFunc("GET "+asset.path, guard(func(w http.ResponseWriter, r *http.Request) {
@@ -130,6 +144,7 @@ func registerDiagnostics(mux *http.ServeMux, logs *diagnosticLog, status func() 
 		body, _ := json.Marshal(snapshot)
 		_, _ = w.Write(body)
 	}))
+	mux.HandleFunc("GET /diagnostics/logs/{id}", guard(logs.packetDetails))
 	mux.HandleFunc("GET /diagnostics/download", guard(func(w http.ResponseWriter, r *http.Request) {
 		snapshot := logs.snapshot(0)
 		state, _ := json.Marshal(status())

@@ -326,6 +326,15 @@ func (e *Engine) RoutingStatus() RoutingStatus {
 }
 func (e *Engine) IsRefusal(text string) bool { return e.policy().isRefusal(text) }
 func IsRefusal(text string) bool             { return builtInRouting.isRefusal(text) }
+
+// DecideWithWakeWord supplies the same activation tag as a speaker session.
+func (e *Engine) DecideWithWakeWord(ctx context.Context, text, word string) RouteDecision {
+	if word != "" {
+		ctx = context.WithValue(ctx, wakewordTagKey{}, stationWakewordTag(word))
+	}
+	return e.Decide(ctx, text)
+}
+
 func (e *Engine) Decide(ctx context.Context, text string) (decision RouteDecision) {
 	ctx, snapshot, ticket := e.dialogue().Start(ctx)
 	defer func() {
@@ -337,6 +346,7 @@ func (e *Engine) Decide(ctx context.Context, text string) (decision RouteDecisio
 		decision.ticket = ticket
 		decision.prepared = true
 	}()
+	awaitingHomeReply := snapshot.Route == "home" && e.dialogue().TakeHomeQuestion(ctx, ticket)
 	p := e.policy()
 	if configvoice.RecoveryAction(text) != "" {
 		return RouteDecision{Route: "recovery", Source: "bridge_recovery"}
@@ -369,7 +379,7 @@ func (e *Engine) Decide(ctx context.Context, text string) (decision RouteDecisio
 		}
 		return d
 	}
-	if len(snapshot.Messages) > 0 && dialogue.IsFollowup(text) {
+	if len(snapshot.Messages) > 0 && (awaitingHomeReply || dialogue.IsFollowup(text)) {
 		return RouteDecision{Route: snapshot.Route, Source: "dialogue"}
 	}
 	if p.homeProbeEnabled && e.HomeProbe != nil && e.Home != nil && !e.HomeOff.Load() && e.HomeProbe(ctx, text) != "" {

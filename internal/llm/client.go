@@ -60,6 +60,8 @@ type Client struct {
 	// AccessToken supplies renewable subscription credentials for the ChatGPT API.
 	// APIKey is never used in this mode.
 	AccessToken func(context.Context) (string, error)
+	// SubscriptionModel resolves the running Bridge's selection for each new ChatGPT request.
+	SubscriptionModel func() string
 }
 
 var serviceMarkup = regexp.MustCompile(`(?i)(?:</?[|｜]|<\s*/?\s*(?:[\w.-]+:)?(?:(?:tool_calls?|function_calls?|tool_responses?|tool_results?|think(?:ing)?|analysis|reasoning(?:_content)?)\b|(?:function|parameter|invoke)(?:\s*=|\s+|\s*>|$)))`)
@@ -186,8 +188,14 @@ func (c *Client) chatCompletions(ctx context.Context, messages []Message, struct
 	if len(result.Choices) == 0 || (strings.TrimSpace(result.Choices[0].Message.Content) == "" && len(result.Choices[0].Message.ToolCalls) == 0) {
 		return Message{}, errors.New("LLM returned no answer")
 	}
-	if result.Choices[0].FinishReason == "length" {
+	switch result.Choices[0].FinishReason {
+	case "length":
 		return Message{}, errors.New("LLM answer exceeded token budget")
+	case "error":
+		// Some OpenAI-compatible gateways (e.g. Hermes Agent) report a failed provider call as
+		// HTTP 200 with finish_reason "error" and a diagnostic text in content; speaking that
+		// text would read an internal error message aloud.
+		return Message{}, errors.New("LLM backend reported an error")
 	}
 	m := result.Choices[0].Message
 	m.Role = "assistant"

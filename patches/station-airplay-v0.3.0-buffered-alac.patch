@@ -1,7 +1,8 @@
-diff -ru original/audio/server.go modified/audio/server.go
---- original/audio/server.go	2026-11-22 09:20:58.689528959 +0000
-+++ modified/audio/server.go	2026-11-22 09:21:46.480982014 +0000
-@@ -22,6 +22,7 @@
+diff --git a/audio/server.go b/audio/server.go
+index 1e0c7c1..32e2508 100644
+--- a/audio/server.go
++++ b/audio/server.go
+@@ -23,6 +23,7 @@ type Server struct {
  	cancel                       context.CancelFunc
  	rate                         int
  	sharedKey                    []byte
@@ -9,7 +10,7 @@ diff -ru original/audio/server.go modified/audio/server.go
  	PeerIP                       net.IP
  	mu                           sync.Mutex
  	listener                     net.Listener
-@@ -45,6 +46,15 @@
+@@ -46,6 +47,15 @@ func NewServer(p *Player) *Server {
  	return &Server{player: p, ctx: ctx, cancel: cancel, rate: 44100, buffer: NewBuffer(128), wake: make(chan struct{}, 1), inputDone: make(chan struct{}), done: make(chan struct{})}
  }
  func (s *Server) Setup(key []byte, rate int) (int, error) {
@@ -25,7 +26,7 @@ diff -ru original/audio/server.go modified/audio/server.go
  	if len(key) != 32 || (rate != 44100 && rate != 48000) {
  		return 0, fmt.Errorf("unsupported audio key/format")
  	}
-@@ -65,6 +75,7 @@
+@@ -66,6 +76,7 @@ func (s *Server) Setup(key []byte, rate int) (int, error) {
  		return 0, err
  	}
  	s.rate = rate
@@ -33,7 +34,7 @@ diff -ru original/audio/server.go modified/audio/server.go
  	s.sharedKey = append([]byte(nil), key...)
  	s.listener = l
  	s.started = true
-@@ -265,7 +276,7 @@
+@@ -266,7 +277,7 @@ func (s *Server) Done() <-chan struct{} { return s.done }
  type frameDecoder interface{ Decode([]byte) ([]byte, error) }
  
  func (s *Server) newDecoder() (frameDecoder, error) {
@@ -42,10 +43,11 @@ diff -ru original/audio/server.go modified/audio/server.go
  		return codec.NewAlacDecoder()
  	}
  	d := codec.NewAacDecoder()
-diff -ru original/audio/server_test.go modified/audio/server_test.go
---- original/audio/server_test.go	2026-11-22 09:20:58.689553822 +0000
-+++ modified/audio/server_test.go	2026-11-22 09:22:29.471245424 +0000
-@@ -6,6 +6,7 @@
+diff --git a/audio/server_test.go b/audio/server_test.go
+index 462a098..3745a55 100644
+--- a/audio/server_test.go
++++ b/audio/server_test.go
+@@ -6,6 +6,7 @@ import (
  	"fmt"
  	"github.com/skrashevich/station-airplay/codec"
  	"github.com/skrashevich/station-airplay/ptp"
@@ -53,7 +55,7 @@ diff -ru original/audio/server_test.go modified/audio/server_test.go
  	"io"
  	"net"
  	"os"
-@@ -237,3 +238,57 @@
+@@ -237,3 +238,57 @@ func TestBufferedAnchorSurvivesGroupGrandmasterChanges(t *testing.T) {
  		t.Fatalf("output=%d err=%v", len(b), err)
  	}
  }
@@ -111,10 +113,11 @@ diff -ru original/audio/server_test.go modified/audio/server_test.go
 +		t.Fatalf("buffered ALAC output: got %d bytes, want %d, err=%v", len(got), len(want), err)
 +	}
 +}
-diff -ru original/handlers/handler.go modified/handlers/handler.go
---- original/handlers/handler.go	2026-11-22 09:20:58.696011062 +0000
-+++ modified/handlers/handler.go	2026-11-22 09:40:11.952229311 +0000
-@@ -60,6 +60,13 @@
+diff --git a/handlers/handler.go b/handlers/handler.go
+index fd6da69..813a591 100644
+--- a/handlers/handler.go
++++ b/handlers/handler.go
+@@ -60,6 +60,13 @@ func (r *Rstp) OnRequest(_ *rtsp.Conn, req *rtsp.Request) {
  	r.logger.Printf("RTSP %s /%s", req.Method, req.Path)
  }
  func (r *Rstp) OnResponse(_ *rtsp.Conn, _ *rtsp.Response) {}
@@ -128,7 +131,7 @@ diff -ru original/handlers/handler.go modified/handlers/handler.go
  func (r *Rstp) Handle(c *rtsp.Conn, req *rtsp.Request) (response *rtsp.Response, failure error) {
  	defer func() {
  		if recover() != nil {
-@@ -85,8 +92,7 @@
+@@ -85,8 +92,7 @@ func (r *Rstp) Handle(c *rtsp.Conn, req *rtsp.Request) (response *rtsp.Response,
  	if req.Method == "POST" && (req.Path == "pair-setup" || req.Path == "pair-verify") {
  		return r.OnPostWeb(c, req)
  	}
@@ -138,10 +141,11 @@ diff -ru original/handlers/handler.go modified/handlers/handler.go
  		return &rtsp.Response{StatusCode: rtsp.StatusConnectionAuthorizationRequired}, nil
  	}
  	switch req.Method {
-diff -ru original/handlers/parameter.go modified/handlers/parameter.go
---- original/handlers/parameter.go	2026-11-22 09:20:58.696099757 +0000
-+++ modified/handlers/parameter.go	2026-11-22 09:40:11.802667396 +0000
-@@ -15,6 +15,9 @@
+diff --git a/handlers/parameter.go b/handlers/parameter.go
+index 06e2f43..30e799f 100644
+--- a/handlers/parameter.go
++++ b/handlers/parameter.go
+@@ -15,6 +15,9 @@ func (r *Rstp) OnGetParameterWeb(req *rtsp.Request) (*rtsp.Response, error) {
  	return &rtsp.Response{StatusCode: rtsp.StatusOK, Header: rtsp.Header{"Content-Type": {"text/parameters"}}, Body: []byte(fmt.Sprintf("volume: %.6f\r\n", r.currentVolume()))}, nil
  }
  func (r *Rstp) OnSetParameterWeb(req *rtsp.Request) (*rtsp.Response, error) {
@@ -151,10 +155,11 @@ diff -ru original/handlers/parameter.go modified/handlers/parameter.go
  	scanner := bufio.NewScanner(bytes.NewReader(req.Body))
  	for scanner.Scan() {
  		line := scanner.Text()
-diff -ru original/handlers/realtime_test.go modified/handlers/realtime_test.go
---- original/handlers/realtime_test.go	2026-11-22 09:20:58.696180699 +0000
-+++ modified/handlers/realtime_test.go	2026-11-22 09:21:46.481101437 +0000
-@@ -106,3 +106,32 @@
+diff --git a/handlers/realtime_test.go b/handlers/realtime_test.go
+index 785f159..bfa0a12 100644
+--- a/handlers/realtime_test.go
++++ b/handlers/realtime_test.go
+@@ -106,3 +106,32 @@ func TestRealtimeFlushTimestampValidation(t *testing.T) {
  		})
  	}
  }
@@ -187,10 +192,11 @@ diff -ru original/handlers/realtime_test.go modified/handlers/realtime_test.go
 +		t.Fatal("accepted unsupported buffered ALAC profile")
 +	}
 +}
-diff -ru original/handlers/setup.go modified/handlers/setup.go
---- original/handlers/setup.go	2026-11-22 09:20:58.696202559 +0000
-+++ modified/handlers/setup.go	2026-11-22 09:21:46.481055763 +0000
-@@ -54,10 +54,10 @@
+diff --git a/handlers/setup.go b/handlers/setup.go
+index ddf203b..e379207 100644
+--- a/handlers/setup.go
++++ b/handlers/setup.go
+@@ -54,10 +54,10 @@ func plistResponse(value any) (*rtsp.Response, error) {
  	return &rtsp.Response{StatusCode: rtsp.StatusOK, Header: rtsp.Header{"Content-Type": {"application/x-apple-binary-plist"}}, Body: body}, nil
  }
  func streamRate(v setupStreamRequest) (int, error) {
@@ -203,7 +209,7 @@ diff -ru original/handlers/setup.go modified/handlers/setup.go
  		}
  		return 44100, nil
  	}
-@@ -144,6 +144,8 @@
+@@ -144,6 +144,8 @@ func (r *Rstp) OnSetupWeb(req *rtsp.Request) (*rtsp.Response, error) {
  		if err == nil {
  			s.SetRealtimeControlPort(stream.ControlPort)
  		}
@@ -212,10 +218,11 @@ diff -ru original/handlers/setup.go modified/handlers/setup.go
  	} else {
  		port, err = s.Setup(stream.SharedKey, rate)
  	}
-diff -ru original/rtsp/body.go modified/rtsp/body.go
---- original/rtsp/body.go	2026-11-22 09:20:58.698228705 +0000
-+++ modified/rtsp/body.go	2026-11-22 09:40:11.802373377 +0000
-@@ -10,7 +10,7 @@
+diff --git a/rtsp/body.go b/rtsp/body.go
+index ecd63d4..0f7a18b 100644
+--- a/rtsp/body.go
++++ b/rtsp/body.go
+@@ -10,7 +10,7 @@ import (
  
  type body []byte
  
@@ -224,7 +231,7 @@ diff -ru original/rtsp/body.go modified/rtsp/body.go
  	cls, ok := header["Content-Length"]
  	if !ok {
  		*b = nil
-@@ -26,9 +26,9 @@
+@@ -26,9 +26,9 @@ func (b *body) read(header Header, rb *bufio.Reader) error {
  		return fmt.Errorf("invalid Content-Length")
  	}
  
@@ -236,10 +243,11 @@ diff -ru original/rtsp/body.go modified/rtsp/body.go
  	}
  
  	*b = make([]byte, cl)
-diff -ru original/rtsp/protocol_test.go modified/rtsp/protocol_test.go
---- original/rtsp/protocol_test.go	2026-11-22 09:20:58.698271166 +0000
-+++ modified/rtsp/protocol_test.go	2026-11-22 09:40:11.952229311 +0000
-@@ -2,6 +2,7 @@
+diff --git a/rtsp/protocol_test.go b/rtsp/protocol_test.go
+index f2c4db4..bd05d0b 100644
+--- a/rtsp/protocol_test.go
++++ b/rtsp/protocol_test.go
+@@ -2,6 +2,7 @@ package rtsp
  
  import (
  	"bufio"
@@ -247,7 +255,7 @@ diff -ru original/rtsp/protocol_test.go modified/rtsp/protocol_test.go
  	"strings"
  	"testing"
  )
-@@ -23,3 +24,27 @@
+@@ -23,3 +24,27 @@ func TestOptionsAsterisk(t *testing.T) {
  		t.Fatal(err)
  	}
  }
@@ -275,10 +283,11 @@ diff -ru original/rtsp/protocol_test.go modified/rtsp/protocol_test.go
 +		})
 +	}
 +}
-diff -ru original/rtsp/request.go modified/rtsp/request.go
---- original/rtsp/request.go	2026-11-22 09:20:58.698290721 +0000
-+++ modified/rtsp/request.go	2026-11-22 09:40:11.802492801 +0000
-@@ -5,6 +5,7 @@
+diff --git a/rtsp/request.go b/rtsp/request.go
+index 2008c14..71c5875 100644
+--- a/rtsp/request.go
++++ b/rtsp/request.go
+@@ -5,6 +5,7 @@ import (
  	"bufio"
  	"bytes"
  	"fmt"
@@ -286,7 +295,7 @@ diff -ru original/rtsp/request.go modified/rtsp/request.go
  	"strconv"
  )
  
-@@ -53,6 +54,20 @@
+@@ -53,6 +54,20 @@ type Request struct {
  
  // Read reads a request.
  func (req *Request) Read(rb *bufio.Reader) error {
@@ -307,7 +316,7 @@ diff -ru original/rtsp/request.go modified/rtsp/request.go
  	byts, err := readBytesLimited(rb, ' ', requestMaxMethodLength)
  	if err != nil {
  		return err
-@@ -100,7 +115,11 @@
+@@ -100,7 +115,11 @@ func (req *Request) Read(rb *bufio.Reader) error {
  		return err
  	}
  
@@ -320,10 +329,11 @@ diff -ru original/rtsp/request.go modified/rtsp/request.go
  	if err != nil {
  		return err
  	}
-diff -ru original/rtsp/response.go modified/rtsp/response.go
---- original/rtsp/response.go	2026-11-22 09:20:58.698313558 +0000
-+++ modified/rtsp/response.go	2026-11-22 09:40:11.802443146 +0000
-@@ -178,7 +178,7 @@
+diff --git a/rtsp/response.go b/rtsp/response.go
+index 4efefa1..df18024 100644
+--- a/rtsp/response.go
++++ b/rtsp/response.go
+@@ -178,7 +178,7 @@ func (res *Response) Read(rb *bufio.Reader) error {
  		return err
  	}
  
@@ -332,10 +342,11 @@ diff -ru original/rtsp/response.go modified/rtsp/response.go
  	if err != nil {
  		return err
  	}
-diff -ru original/rtsp/server.go modified/rtsp/server.go
---- original/rtsp/server.go	2026-11-22 09:20:58.698336605 +0000
-+++ modified/rtsp/server.go	2026-11-22 09:40:11.802571438 +0000
-@@ -81,7 +81,8 @@
+diff --git a/rtsp/server.go b/rtsp/server.go
+index ab30195..5f0d642 100644
+--- a/rtsp/server.go
++++ b/rtsp/server.go
+@@ -81,7 +81,8 @@ func Serve(ctx context.Context, l net.Listener, factory func() (Handler, error),
  				}
  				conn.c.SetReadDeadline(deadline)
  				req := new(Request)
@@ -345,10 +356,11 @@ diff -ru original/rtsp/server.go modified/rtsp/server.go
  					if !errors.Is(err, io.EOF) && ctx.Err() == nil {
  						logger.Printf("RTSP read: %v", err)
  					}
-diff -ru original/rtsp/utils.go modified/rtsp/utils.go
---- original/rtsp/utils.go	2026-11-22 09:20:58.698400996 +0000
-+++ modified/rtsp/utils.go	2026-11-22 09:40:11.802531351 +0000
-@@ -8,6 +8,7 @@
+diff --git a/rtsp/utils.go b/rtsp/utils.go
+index 5b7f625..b13e9a6 100644
+--- a/rtsp/utils.go
++++ b/rtsp/utils.go
+@@ -8,6 +8,7 @@ import (
  
  const (
  	rtspMaxContentLength = 128 * 1024
@@ -356,10 +368,11 @@ diff -ru original/rtsp/utils.go modified/rtsp/utils.go
  )
  
  func readByteEqual(rb *bufio.Reader, cmp byte) error {
-diff -ru original/runtime.go modified/runtime.go
---- original/runtime.go	2026-11-22 09:20:58.698423414 +0000
-+++ modified/runtime.go	2026-11-22 11:47:12.103221580 +0000
-@@ -141,13 +141,21 @@
+diff --git a/runtime.go b/runtime.go
+index 6cb8168..d25ee54 100644
+--- a/runtime.go
++++ b/runtime.go
+@@ -143,13 +143,21 @@ func openService(ctx context.Context, cfg settings) (_ service, failure error) {
  	s.player.BindIP, s.player.Timing, s.player.OutputDelay = env.IP, s.timing, cfg.delay
  	s.player.SetVolume(cfg.volume)
  	actualPort := s.control.Addr().(*net.TCPAddr).Port

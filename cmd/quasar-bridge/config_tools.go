@@ -55,7 +55,7 @@ var voiceSettings = []voiceSetting{
 	{"conversation_log.max_backups", "Число архивных журналов: целое число 0..20.", "", false},
 	{"conversation_log.max_text_chars", "Лимит символов записи: целое число 1..64000.", "", false},
 	{"routing.default_route", "Маршрут по умолчанию: classify, yandex, llm или home.", "", false},
-	{"routing.classifier.enabled", "Логическое: включить LLM-классификатор запросов без совпавшего правила. При false используется маршрут по умолчанию. Если поле отсутствует, действует прежнее поведение default_route.", "", false},
+	{"routing.classifier.enabled", "Логическое: включить LLM-классификатор запросов без совпавшего правила. При false используется маршрут по умолчанию. Если поле отсутствует, действует прежнее поведение default_route.", "QUASAR_ROUTING_CLASSIFIER", false},
 	{"routing.rules", "Массив правил по порядку: name, route (yandex/llm/home/music_assistant), disabled, match с contains_any, contains_all_groups, contains_none, starts_with_any, regex, wake_words (ID слов из station-wakeword). Для music_assistant укажите regex с именованной группой query. Перед изменением прочитай текущие правила и сохрани остальные.", "", false},
 	{"routing.home_probe_enabled", "Правило home_devices знает общие слова: свет, розетка, штора. Если запрос не подошёл ни под одно правило, мост сверяет его с шаблонами Speech-to-Phrase через /match. Известные команды, например «включи чайник», передаются в Assist. Проверка занимает миллисекунды. QUASAR_HOME_PROBE=0 отключает её.", "QUASAR_HOME_PROBE", false},
 	{"routing.classifier.prompt", "Непустая строка: инструкция классификатора маршрута.", "", false},
@@ -82,6 +82,63 @@ var voiceSettings = []voiceSetting{
 	{"airplay.initial_volume_db", "Начальная громкость AirPlay в децибелах: число -144..0; null — по умолчанию.", "", true},
 }
 
+var settingLabels = map[string]string{
+	"mode":                                "Режим Bridge",
+	"diagnostics.network_access":          "Открыть панель в локальной сети",
+	"llm_model":                           "Модель",
+	"llm_api":                             "Формат API",
+	"llm_reasoning_effort":                "Усилие рассуждения",
+	"llm_max_output_tokens":               "Максимум токенов ответа",
+	"llm_hosted_tools":                    "Серверные инструменты",
+	"llm_chat_parameters":                 "Параметры генерации",
+	"llm_strip_prefixes":                  "Обращения к модели",
+	"llm_tts_markup":                      "Голоса и звуковые эффекты",
+	"home_warm_area":                      "Область Home Assistant",
+	"listen_after_reply":                  "Слушать после ответа",
+	"dialogue_context.enabled":            "Контекст диалога",
+	"dialogue_context.ttl_seconds":        "Время жизни контекста, с",
+	"dialogue_context.max_turns":          "Пар вопрос / ответ",
+	"dialogue_context.max_chars":          "Максимум символов контекста",
+	"local_progress.enabled":              "Звук ожидания ответа",
+	"local_progress.after_ms":             "Задержка первого звука, мс",
+	"local_progress.interval_ms":          "Интервал повторения, мс",
+	"conversation_log.enabled":            "Запись диалогов",
+	"conversation_log.max_size_mb":        "Размер журнала, МиБ",
+	"conversation_log.max_backups":        "Число архивов",
+	"conversation_log.max_text_chars":     "Символов в записи",
+	"routing.default_route":               "Маршрут по умолчанию",
+	"routing.classifier.enabled":          "Классификация моделью",
+	"routing.rules":                       "Правила маршрутизации",
+	"routing.home_probe_enabled":          "Известные команды HA",
+	"routing.classifier.prompt":           "Инструкция классификатора",
+	"routing.classifier.timeout_ms":       "Тайм-аут классификации, мс",
+	"routing.classifier.on_error":         "Маршрут при ошибке",
+	"routing.refusal.enabled":             "Передавать модели после отказа Алисы",
+	"routing.refusal.prefixes":            "Начала фраз отказа",
+	"routing.refusal.contains_any":        "Фразы отказа",
+	"assistant_tools.web":                 "Чтение веб-страниц",
+	"assistant_tools.history":             "Поиск в истории",
+	"assistant_tools.time":                "Текущее время",
+	"assistant_tools.updates":             "Обновления Bridge",
+	"assistant_tools.play_sound":          "Воспроизведение звука",
+	"assistant_tools.timezone":            "Часовой пояс",
+	"assistant_tools.max_rounds":          "Раундов инструментов",
+	"assistant_tools.max_calls":           "Вызовов за раунд",
+	"assistant_tools.web_timeout_ms":      "Тайм-аут веб-запроса, мс",
+	"assistant_tools.web_max_bytes":       "Размер веб-ответа, байт",
+	"assistant_tools.web_max_chars":       "Символов текста страницы",
+	"assistant_tools.history_max_scan_mb": "Объём поиска в истории, МиБ",
+	"airplay.disabled":                    "Полностью отключить AirPlay",
+	"airplay.name":                        "Имя приёмника",
+	"airplay.output_delay_ms":             "Задержка аудио, мс",
+	"airplay.initial_volume_db":           "Начальная громкость, дБ",
+}
+
+func settingOverridden(environment string) bool {
+	value, exists := os.LookupEnv(environment)
+	return exists && (environment != "QUASAR_ROUTING_CLASSIFIER" || value == "0")
+}
+
 type configurationControl struct {
 	mu               sync.Mutex
 	path             string
@@ -99,6 +156,21 @@ type configurationResult struct {
 	Pending          []string `json:"pending"`
 	RestartRequired  bool     `json:"restart_required"`
 	RestartScheduled bool     `json:"restart_scheduled"`
+}
+
+type configurationEntry struct {
+	voiceSetting
+	Label     string         `json:"label"`
+	Active    jsontext.Value `json:"active"`
+	Saved     jsontext.Value `json:"saved"`
+	Effective jsontext.Value `json:"effective"`
+	Pending   bool           `json:"pending"`
+	Writable  bool           `json:"writable"`
+}
+
+type configurationCatalog struct {
+	configurationResult
+	Settings []configurationEntry `json:"settings"`
 }
 
 func requiresRestart(active, next config) bool {
@@ -132,31 +204,20 @@ func (c *configurationControl) Get(ctx context.Context, section string) (any, er
 	if err != nil {
 		return nil, err
 	}
-	type entry struct {
-		voiceSetting
-		Active    jsontext.Value `json:"active"`
-		Saved     jsontext.Value `json:"saved"`
-		Effective jsontext.Value `json:"effective"`
-		Pending   bool           `json:"pending"`
-		Writable  bool           `json:"writable"`
-	}
-	entries := []entry{}
+	entries := []configurationEntry{}
 	for _, setting := range voiceSettings {
 		if section != "" && setting.Path != section && !strings.HasPrefix(setting.Path, section+".") {
 			continue
 		}
 		active, effective := configValue(c.active, setting.Path), configValue(next, setting.Path)
 		saved := configurationValue(raw, setting.Path)
-		_, overridden := os.LookupEnv(setting.Environment)
-		entries = append(entries, entry{setting, active, saved, effective, !bytes.Equal(active, effective), !overridden})
+		overridden := settingOverridden(setting.Environment)
+		entries = append(entries, configurationEntry{setting, settingLabels[setting.Path], active, saved, effective, !bytes.Equal(active, effective), !overridden})
 	}
 	if len(entries) == 0 {
 		return nil, errors.New("unknown or unavailable configuration section")
 	}
-	return struct {
-		configurationResult
-		Settings []entry `json:"settings"`
-	}{c.result("ok", next), entries}, nil
+	return configurationCatalog{c.result("ok", next), entries}, nil
 }
 
 func (c *configurationControl) Set(ctx context.Context, changes map[string]jsontext.Value) (any, error) {
@@ -203,10 +264,8 @@ func (c *configurationControl) setLocked(ctx context.Context, changes map[string
 			return nil, errors.New("unknown or unavailable configuration path")
 		}
 		setting := voiceSettings[i]
-		if setting.Environment != "" {
-			if _, ok := os.LookupEnv(setting.Environment); ok {
-				return nil, fmt.Errorf("%s is overridden by %s; edit runtime environment manually", path, setting.Environment)
-			}
+		if settingOverridden(setting.Environment) {
+			return nil, fmt.Errorf("%s is overridden by %s; edit runtime environment manually", path, setting.Environment)
 		}
 		if !changes[path].IsValid() || (bytes.Equal(bytes.TrimSpace(changes[path]), []byte("null")) && path != "airplay.output_delay_ms" && path != "airplay.initial_volume_db") {
 			return nil, fmt.Errorf("invalid value for %s; null is only allowed for optional AirPlay values", path)

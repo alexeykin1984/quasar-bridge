@@ -55,7 +55,9 @@ if [ -r "$base/runtime.env" ]; then
  set +a
 fi
 QUASAR_DNS_SERVER=$(cat "$base/dns-server")
-export QUASAR_DNS_SERVER
+export QUASAR_DNS_SERVER QUASAR_STATION1_SUPERVISED=1
+restart_request=$base/restart-request
+rm -f "$restart_request"
 cp "$stock" stock.snapshot
 cp stock.snapshot live.cfg
 rm -f endpoint-backup.json
@@ -82,15 +84,26 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-./quasar-bridge -config "$base/config.json" &
-bridge=$!
-ready=0
-for tick in 1 2 3 4 5; do
- if health >/dev/null 2>&1; then ready=1; break; fi
- kill -0 "$bridge" 2>/dev/null || exit 1
- sleep 1
-done
-[ "$ready" = 1 ] || exit 1
+start_bridge() {
+ ./quasar-bridge -config "$base/config.json" &
+ bridge=$!
+ for tick in 1 2 3 4 5; do
+  if health >/dev/null 2>&1; then return 0; fi
+  kill -0 "$bridge" 2>/dev/null || return 1
+  sleep 1
+ done
+ return 1
+}
+stop_bridge() {
+ kill "$bridge" 2>/dev/null || true
+ for tick in 1 2 3 4 5 6; do
+  kill -0 "$bridge" 2>/dev/null || break
+  sleep 1
+ done
+ if kill -0 "$bridge" 2>/dev/null; then kill -KILL "$bridge" 2>/dev/null || true; fi
+ wait "$bridge" 2>/dev/null || true
+}
+start_bridge
 previous=$(platform)
 "$bb" mount -o bind "$PWD/live.cfg" "$stock"
 owns_mount=1
@@ -101,6 +114,12 @@ elapsed=0
 failures=0
 seen_voice=0
 while [ ! -e "$disabled" ]; do
+ if [ -f "$restart_request" ]; then
+  rm -f "$restart_request"
+  stop_bridge
+  start_bridge
+  echo BRIDGE_RESTARTED
+ fi
  if health >/dev/null 2>&1; then failures=0; else failures=$((failures+1)); fi
  if [ "$failures" -ge 3 ]; then echo BRIDGE_HEALTH_FAILED; exit 1; fi
  if voice; then

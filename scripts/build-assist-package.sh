@@ -19,18 +19,18 @@ docker run --rm -e DEBIAN_FRONTEND=noninteractive \
     -v "$work/src:/src" -v "$work/dist:/dist" -v qb-gomod:/go/pkg/mod \
     -v qb-gocache:/root/.cache/go-build -w /src golang:1.27.3 sh -ec '
         module=github.com/skrashevich/station-airplay
-        version=v0.2.2
+        version=v0.3.0
         test "$(go list -m -f "{{.Version}}" "$module")" = "$version"
         go mod download "$module@$version"
         cp -r "$(go env GOMODCACHE)/$module@$version" /tmp/station-airplay
         chmod -R u+w /tmp/station-airplay
-        (cd /tmp/station-airplay && git apply /src/patches/station-airplay-v0.2.2-buffered-alac.patch)
+        (cd /tmp/station-airplay && git apply /src/patches/station-airplay-v0.3.0-buffered-alac.patch)
         go mod edit -replace "$module=/tmp/station-airplay"
         go test "$module/..."
         go test ./...
         apt-get update -qq
         apt-get install -y -qq upx-ucl >/dev/null
-        python3 scripts/build-speaker-package.py --arch "$1" --tag v0.8.0 --upx --output "/dist/$2"
+        python3 scripts/build-speaker-package.py --arch "$1" --tag v0.8.2 --upx --output "/dist/$2"
         chown "$3:$4" "/dist/$2" "/dist/$2.sha256"
     ' sh "$arch" "$package" "$(id -u)" "$(id -g)"
 

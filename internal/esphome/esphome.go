@@ -14,6 +14,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -87,9 +88,13 @@ type Config struct {
 type Server struct {
 	cfg Config
 	// OnQuiet / OnHome apply switch changes to the bridge.
-	OnQuiet      func(bool)
-	OnHome       func(bool)
-	OnQuietSound func(string)
+	OnQuiet        func(bool)
+	OnHome         func(bool)
+	OnQuietSound   func(string)
+	Settings       *Settings
+	settingsMu     sync.Mutex
+	settings       []Setting
+	settingsStatus string
 
 	mu            sync.Mutex
 	conns         map[*conn]struct{}
@@ -269,13 +274,13 @@ func (s *Server) handle(ctx context.Context, nc net.Conn) {
 			}
 			return
 		}
-		if !s.dispatch(c, typ, payload) {
+		if !s.dispatch(ctx, c, typ, payload) {
 			return
 		}
 	}
 }
 
-func (s *Server) dispatch(c *conn, typ uint64, payload []byte) bool {
+func (s *Server) dispatch(ctx context.Context, c *conn, typ uint64, payload []byte) bool {
 	switch typ {
 	case msgHelloRequest:
 		var b []byte
@@ -297,18 +302,43 @@ func (s *Server) dispatch(c *conn, typ uint64, payload []byte) bool {
 		for _, f := range s.entities() {
 			c.send(f)
 		}
+		if s.settingsAllowed(c) {
+			s.mu.Lock()
+			settings := append([]Setting(nil), s.settings...)
+			s.mu.Unlock()
+			for _, v := range settings {
+				c.send(settingEntity(v))
+			}
+			c.send(settingsStatusEntity())
+			c.send(settingsService())
+		}
 		c.send(frame(msgListEntitiesDone, nil))
 	case msgSubscribeStates:
 		s.mu.Lock()
 		c.subscribed = true
 		frames := s.states()
+		if s.settingsAllowed(c) {
+			for _, v := range s.settings {
+				frames = append(frames, settingState(v))
+			}
+			frames = append(frames, textState(keySettingsStatus, s.settingsStatus))
+		}
 		s.mu.Unlock()
 		for _, f := range frames {
 			c.send(f)
 		}
 	case msgSwitchCommand:
 		key, state := parseSwitchCommand(payload)
-		s.setSwitch(key, state)
+		if key == keyQuiet || key == keyHome {
+			s.setSwitch(key, state)
+		} else {
+			s.changeSetting(ctx, c, key, strconv.FormatBool(state), true)
+		}
+	case msgConfigTextCommand:
+		key, value := configTextCommand(payload)
+		s.changeSetting(ctx, c, key, value, false)
+	case msgRunSettingsService:
+		s.runSettingsService(ctx, c, payload)
 	case msgSelectCommand:
 		s.selectQuietSound(payload)
 	case msgGetTimeRequest:

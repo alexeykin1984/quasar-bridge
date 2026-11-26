@@ -23,7 +23,7 @@ import (
 // startESPHome serves the ESPHome Native API when QUASAR_ESPHOME_LISTEN is set
 // (e.g. ":6053"). Switches: «Тихий режим» → assist quiet confirmations,
 // «Умный дом через HA» → home route on/off (off sends home commands to Yandex).
-func startESPHome(ctx context.Context, enabled bool, assist *home.Assist, engine *bridge.Engine) *esphome.Server {
+func startESPHome(ctx context.Context, configuration *configurationControl, enabled bool, assist *home.Assist, engine *bridge.Engine) *esphome.Server {
 	listen := os.Getenv("QUASAR_ESPHOME_LISTEN")
 	if !enabled || listen == "" {
 		return nil
@@ -50,7 +50,7 @@ func startESPHome(ctx context.Context, enabled bool, assist *home.Assist, engine
 	}
 	version := strings.TrimPrefix(update.Version, "v")
 	if version == "dev" || version == "" {
-		version = "0.8.0"
+		version = "0.8.2"
 	}
 	cfg := esphome.Config{
 		Name:         name,
@@ -63,6 +63,11 @@ func startESPHome(ctx context.Context, enabled bool, assist *home.Assist, engine
 		QuietSound:   assist != nil,
 	}
 	srv := esphome.New(cfg, assist != nil && assist.IsQuiet(), true)
+	srv.Settings = esphomeSettings(configuration)
+	if srv.Settings != nil {
+		srv.InitializeSettings(ctx)
+		go srv.RunSettings(ctx)
+	}
 	// Apply saved switch states, then keep them in sync.
 	if assist != nil {
 		assist.SetQuiet(srv.Quiet())
